@@ -630,28 +630,6 @@ void World::draw(const glm::vec3 &cameraPos, const glm::vec3 &cameraFront,
     }
 }
 
-void World::drawShadowChunks(const Frustum &lightFrustum, GLint uSpawnTimeLoc,
-                             int playerChunkX, int playerChunkZ, int maxDistance)
-{
-    const int maxDistSq = maxDistance * maxDistance;
-    for (auto &[key, chunk] : chunks)
-    {
-        if (!chunk || chunk->empty || !chunk->mesh)
-            continue;
-
-        const int dx = chunk->chunkX - playerChunkX;
-        const int dz = chunk->chunkZ - playerChunkZ;
-        if (dx * dx + dz * dz > maxDistSq)
-            continue;
-
-        if (!lightFrustum.isBoxVisible(chunk->getMinBounds(), chunk->getMaxBounds()))
-            continue;
-
-        glUniform1f(uSpawnTimeLoc, chunk->spawnTime);
-        chunk->mesh->draw();
-    }
-}
-
 //  Block operations
 
 bool World::isSolid(int x, int y, int z)
@@ -930,7 +908,11 @@ void World::updateLOD(int playerChunkX, int playerChunkZ, glm::vec3 cameraPos,
 
         if (!tile.empty)
         {
-            tile.mesh = std::make_unique<Mesh>(lodResult.vertices.data(), (unsigned int)(lodResult.vertices.size() * sizeof(float)));
+            tile.mesh = std::make_unique<Mesh>(
+                lodResult.vertices.data(),
+                (unsigned int)(lodResult.vertices.size() * sizeof(float)),
+                lodResult.indices.data(),
+                (unsigned int)(lodResult.indices.size() * sizeof(unsigned int)));
         }
 
         lodTiles[key] = std::move(tile);

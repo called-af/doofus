@@ -1,6 +1,25 @@
 #include "Mesh.h"
 
-Mesh::Mesh(const float *vertices, unsigned int size) {
+Mesh::Mesh(const float *vertices, unsigned int size)
+    : EBO(0), indexCount(0) {
+  setupVertexArray(vertices, size);
+}
+
+Mesh::Mesh(const float *vertices, unsigned int size,
+           const unsigned int *indices, unsigned int indexSize)
+    : indexCount(indexSize / sizeof(unsigned int)) {
+  setupVertexArray(vertices, size);
+
+  // The element buffer binding is part of VAO state, so it must be created
+  // while the VAO is bound.
+  glBindVertexArray(VAO);
+  glGenBuffers(1, &EBO);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, indexSize, indices, GL_STATIC_DRAW);
+  glBindVertexArray(0);
+}
+
+void Mesh::setupVertexArray(const float *vertices, unsigned int size) {
   vertexCount = size / (7 * sizeof(float));
   bufferCapacity = size;
 
@@ -30,6 +49,8 @@ Mesh::Mesh(const float *vertices, unsigned int size) {
                         (void *)(6 * sizeof(float)));
 
   glEnableVertexAttribArray(3);
+
+  glBindVertexArray(0);
 }
 
 void Mesh::update(const float *vertices, unsigned int size) {
@@ -45,10 +66,15 @@ void Mesh::update(const float *vertices, unsigned int size) {
 
 void Mesh::draw() {
   glBindVertexArray(VAO);
-  glDrawArrays(GL_TRIANGLES, 0, vertexCount);
+  if (indexCount > 0)
+    glDrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_INT, 0);
+  else
+    glDrawArrays(GL_TRIANGLES, 0, vertexCount);
 }
 
 Mesh::~Mesh() {
   glDeleteVertexArrays(1, &VAO);
   glDeleteBuffers(1, &VBO);
+  if (EBO != 0)
+    glDeleteBuffers(1, &EBO);
 }

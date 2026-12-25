@@ -2,6 +2,7 @@
 
 #include "../noise/FBMNoise.h"
 #include "../noise/RidgeNoise.h"
+#include "../noise/Noise.h"
 #include "../../core/Setting.h"
 
 #include <algorithm>
@@ -28,7 +29,9 @@ int ContinentTerrain::applyErosion(int h, const TerrainSample &t)
 int ContinentTerrain::estimateBodyBottom(int topHeight, float pDepth, int worldX, int worldZ)
 {
     constexpr int maxThickness = 80;
-    constexpr int minThickness = 2;
+    // One-block body slab at the outermost rim: the edge is already a very
+    // thin ledge and the hole field removes most of its outer fringe.
+    constexpr int minThickness = 1;
 
     // pDepth raw (0..1): tepi kecil → tipis, tengah besar → tebal
     const float thicknessFactor = std::pow(pDepth, Setting::rimThinPower);
@@ -36,17 +39,20 @@ int ContinentTerrain::estimateBodyBottom(int topHeight, float pDepth, int worldX
         minThickness +
         static_cast<int>(thicknessFactor * (maxThickness - minThickness));
 
-    // Variasi organik per-kolom: noise modulate ketebalan rim atas
-    // Frekuensi rendah = variasi lebar (bukan pixelated), amplitudo proporsional ke zone tepi
-    // Di tengah (pDepth besar) variasi kecil karena rim sudah tebal; di tepi variasi terasa lebih dramatis
-    const float rimVariationAmp = (1.0f - thicknessFactor) * Setting::rimVariationAmp;
-    const float rimNoise = FBMNoise::generate(
+    // Variasi organik per-kolom (satu tap value-noise murah). Hanya mengikis
+    // ketebalan (tidak pernah menambah) dan memudar ke arah tepi luar, jadi
+    // rim paling luar dijamin tepat satu block.
+    const float outerTaper = std::min(1.0f, thicknessFactor * 8.0f);
+    const float rimVariationAmp =
+        (1.0f - thicknessFactor) * outerTaper * Setting::rimVariationAmp;
+    const float rimNoise = Noise::smooth(
         worldX * Setting::rimVariationScale,
         worldZ * Setting::rimVariationScale,
-        3, 0.5f, 1.0f, Setting::seed + 2200);
-    // rimNoise range -1..1, shift ke 0..1 lalu center ke -0.5..0.5
-    const float rimShift = (rimNoise * 0.5f) * rimVariationAmp;
-    bodyThickness = std::max(minThickness, bodyThickness + static_cast<int>(rimShift));
+        Setting::seed + 2200);
+    const float thinAmount =
+        std::max(0.0f, Setting::rimThinBias - rimNoise * 0.5f);
+    const int rimCarve = static_cast<int>(thinAmount * rimVariationAmp);
+    bodyThickness = std::max(minThickness, bodyThickness - rimCarve);
 
     return topHeight - bodyThickness;
 }
@@ -66,10 +72,11 @@ int ContinentTerrain::sampleHeightAt(int worldX, int worldZ, const TerrainSample
     const int flatHeight = std::clamp(100 + static_cast<int>(variation * 100.0f), 100, 280);
     int height = flatHeight;
 
-    if (smoothDepth > 0.35f)
+    const float zoneDepth = Setting::continentEdgeZoneDepth;
+    if (smoothDepth > zoneDepth)
     {
         // ── INNER ZONE: bukit + puncak ──────────────────────────────────
-        const float blend = (smoothDepth - 0.35f) / 0.65f;
+        const float blend = (smoothDepth - zoneDepth) / (1.0f - zoneDepth);
         const float smoothBlend = blend * blend * (3.0f - 2.0f * blend);
 
         // Lifted peaks: ganti raw ridge dengan (1-(1-p)^2) supaya
@@ -84,10 +91,10 @@ int ContinentTerrain::sampleHeightAt(int worldX, int worldZ, const TerrainSample
     }
     else
     {
-        // ── EDGE ZONE: tepi, thin dan bervariasi ─────────────────────────
+        // ── EDGE ZONE: tepi makin tipis, ragged, dan bolong-bolong ───────
         height += static_cast<int>(t.erosion * 0.5f);
 
-        const float edgeFactor = 1.0f - (smoothDepth / 0.35f);
+        const float edgeFactor = 1.0f - (smoothDepth / zoneDepth);
         const float edgeSmooth = edgeFactor * edgeFactor;
 
         const float undulation = FBMNoise::generate(
@@ -105,6 +112,27 @@ int ContinentTerrain::sampleHeightAt(int worldX, int worldZ, const TerrainSample
             worldX * Setting::edgeBumpScale, worldZ * Setting::edgeBumpScale,
             2, 0.5f, 1.0f, Setting::seed + 1700);
         height += static_cast<int>(bump * edgeSmooth * Setting::edgeBumpAmp);
+
+        // Outer rim makin keluar makin berlubang. Memakai field yang sudah
+        // di-sample (bump + undulation) supaya tidak menambah FBM berat.
+        if (smoothDepth < Setting::islandEdgeHoleDepth)
+        {
+            const float holeSpan = Setting::islandEdgeHoleDepth - Setting::islandEdgeCutoff;
+            const float outward = 1.0f - std::clamp(
+                (smoothDepth - Setting::islandEdgeCutoff) / holeSpan, 0.0f, 1.0f);
+            const float holeField = bump * 0.65f + undulation * 0.35f;
+            const float holeCut = -1.0f + (Setting::islandEdgeHoleCut + 1.0f) * outward;
+            if (holeField < holeCut)
+                return 0;
+        }
+
+        // Satu tap value-noise murah untuk crag; fracture finer reuse
+        // bump * undulation jadi tidak ada FBM/Ridge tambahan.
+        const float crag = Noise::smooth(
+            worldX * Setting::edgeCragScale, worldZ * Setting::edgeCragScale,
+            Setting::seed + 1800);
+        height += static_cast<int>(crag * edgeSmooth * Setting::edgeCragAmp);
+        height += static_cast<int>(bump * undulation * edgeSmooth * Setting::edgeFractureAmp);
     }
 
     // MOUNTAIN MASSIF — gunung besar, hanya tumbuh di daratan cukup dalam
@@ -121,138 +149,121 @@ int ContinentTerrain::sampleHeightAt(int worldX, int worldZ, const TerrainSample
     return std::clamp(applyErosion(height, t), flatHeight - 4, Chunk::HEIGHT - 2);
 }
 
-int ContinentTerrain::sampleBodyBottomAt(int worldX, int worldZ, const TerrainSample &t, int baseFloorY)
+int ContinentTerrain::minBodyBottomY(int baseFloorY)
 {
-    const float raw = (t.plateau - Setting::plateauThreshold) / (1.0f - Setting::plateauThreshold);
-    const float pRaw = std::clamp(raw, 0.0f, 1.0f);
-    const float pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
-
-    const int topHeight = sampleHeightAt(worldX, worldZ, t);
-    return std::max(baseFloorY + 12, estimateBodyBottom(topHeight, pDepth, worldX, worldZ));
+    // Match the original continent-body floor clamp so the foot can still
+    // bridge all the way down to hell.
+    return baseFloorY + 12;
 }
 
-bool ContinentTerrain::isSolidAt(int worldX, int worldZ, int y, const TerrainSample &t, int baseFloorY)
+int ContinentTerrain::stemBottomY(int worldX, int worldZ, int baseFloorY)
 {
-    const float raw = (t.plateau - Setting::plateauThreshold) / (1.0f - Setting::plateauThreshold);
-    const float pClamped = std::clamp(raw, 0.0f, 1.0f);
-    const float pDepth = pClamped * pClamped * (3.0f - 2.0f * pClamped);
+    (void)worldX;
+    (void)worldZ;
+    // Stem starts on the first block above the hell floor, so continent and
+    // hell stay connected (tidak ngambang).
+    return baseFloorY + 1;
+}
 
-    if (pDepth < Setting::islandEdgeCutoff)
+bool ContinentTerrain::isStemSolidAt(int worldX, int worldZ, int y, float pDepth,
+                                     int stemBottom, int stemTop)
+{
+    if (y < stemBottom || y >= stemTop)
         return false;
 
-    const int bodyBottom = sampleBodyBottomAt(worldX, worldZ, t, baseFloorY);
-    if (y >= bodyBottom)
-        return true;
-
-    // Hourglass stem support
-    const int stemTop = bodyBottom;
-    const int stemBottom = baseFloorY + 1;
     const int stemHeight = stemTop - stemBottom;
     if (stemHeight <= 0)
         return false;
 
-    const float tNorm = static_cast<float>(y - stemBottom) / static_cast<float>(stemHeight);
+    // The foot block always touches the hell floor, so even the thinnest rim
+    // columns stay connected instead of floating above hell.
+    if (y == stemBottom)
+        return true;
+
+    const float tNorm =
+        static_cast<float>(y - stemBottom) / static_cast<float>(stemHeight);
     const float midDist = std::abs(tNorm - 0.5f) * 2.0f;
 
     constexpr float waistRatio = 0.55f;
-    const float shapeFactor = waistRatio + (1.0f - waistRatio) * (midDist * midDist);
-    const float baseRequiredDepth = 1.0f - shapeFactor * (1.0f - Setting::islandEdgeCutoff);
+    const float shapeFactor =
+        waistRatio + (1.0f - waistRatio) * (midDist * midDist);
+    const float baseRequiredDepth =
+        1.0f - shapeFactor * (1.0f - Setting::islandEdgeCutoff);
 
-    // SMOOTH BASE TAPER — stem makin tipis mendekati base floor
-    constexpr float taperZone = 0.30f;
-    float taperRaise = 0.0f;
-    if (tNorm < taperZone)
-    {
-        const float ft = 1.0f - (tNorm / taperZone);
-        const float ftSmooth = ft * ft * (3.0f - 2.0f * ft);
-        taperRaise = ftSmooth * (1.0f - Setting::islandEdgeCutoff) * 0.70f;
-    }
+    // Noise only perturbs the threshold by at most [-0.11, +0.07]. Away from
+    // that narrow band the result is deterministic, so skip the expensive
+    // FBM/Ridge taps entirely. This is exact and removes most stem noise
+    // sampling during chunk generation, collision and LOD meshing.
+    if (pDepth >= baseRequiredDepth + 0.07f)
+        return true;
+    if (pDepth < baseRequiredDepth - 0.11f)
+        return false;
 
     const float rockDetail =
-        FBMNoise::generate(worldX * 0.05f + y * 0.15f, worldZ * 0.05f + y * 0.15f, 2, 0.5f, 0.5f,
-                           Setting::seed + 777) * 0.07f;
+        FBMNoise::generate(worldX * 0.05f + y * 0.15f, worldZ * 0.05f + y * 0.15f,
+                           2, 0.5f, 0.5f, Setting::seed + 777) * 0.07f;
     const float verticalRidge =
-        RidgeNoise::generate(static_cast<float>(worldX), static_cast<float>(worldZ + y * 2), 2, 0.5f, 0.03f,
-                             Setting::seed + 888) * 0.04f;
+        RidgeNoise::generate(static_cast<float>(worldX),
+                             static_cast<float>(worldZ + y * 2),
+                             2, 0.5f, 0.03f, Setting::seed + 888) * 0.04f;
 
-    const float finalThreshold = baseRequiredDepth + taperRaise + rockDetail - verticalRidge;
-    return pDepth >= finalThreshold;
+    return pDepth >= baseRequiredDepth + rockDetail - verticalRidge;
+}
+
+int ContinentTerrain::sampleBodyBottomAt(int worldX, int worldZ, const TerrainSample &t, int baseFloorY)
+{
+    const int topHeight = sampleHeightAt(worldX, worldZ, t);
+    if (topHeight <= 0)
+        return 0;
+
+    const float raw = (t.plateau - Setting::plateauThreshold) / (1.0f - Setting::plateauThreshold);
+    const float pRaw = std::clamp(raw, 0.0f, 1.0f);
+    const float pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
+
+    return std::max(minBodyBottomY(baseFloorY),
+                    estimateBodyBottom(topHeight, pDepth, worldX, worldZ));
+}
+
+bool ContinentTerrain::isSolidAt(int worldX, int worldZ, int y, const TerrainSample &t, int baseFloorY)
+{
+    // Same canonical surface height as generation and the LOD mesher. This
+    // also handles the double-smoothstep edge cutoff in one place.
+    const int topHeight = sampleHeightAt(worldX, worldZ, t);
+    if (topHeight <= 0 || y > topHeight)
+        return false;
+
+    const float raw = (t.plateau - Setting::plateauThreshold) / (1.0f - Setting::plateauThreshold);
+    const float pClamped = std::clamp(raw, 0.0f, 1.0f);
+    const float pDepth = pClamped * pClamped * (3.0f - 2.0f * pClamped);
+
+    const int bodyBottom = std::max(minBodyBottomY(baseFloorY),
+                                    estimateBodyBottom(topHeight, pDepth, worldX, worldZ));
+    if (y >= bodyBottom)
+        return true;
+
+    // Hourglass stem support — connected to the hell floor and shared with
+    // the mesher so collision and LOD match the voxel terrain.
+    const int stemTop = bodyBottom;
+    const int stemBottom = stemBottomY(worldX, worldZ, baseFloorY);
+    return isStemSolidAt(worldX, worldZ, y, pDepth, stemBottom, stemTop);
 }
 
 void ContinentTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int worldZ,
                                           const TerrainSample &terrain, float pDepth, int baseFloorY)
 {
-    if (pDepth < Setting::islandEdgeCutoff)
+    // Single source of truth for the continent height. This keeps the voxel
+    // generator, collision, LOD mesher and height queries in sync (including
+    // the rough edge crag/fracture detail).
+    const int h = sampleHeightAt(worldX, worldZ, terrain);
+    if (h <= 0)
         return;
 
-    const float n1 = FBMNoise::generate((worldX + 54321) * 0.0018f,
-                                        (worldZ + 12345) * 0.0018f, 3, 0.5f,
-                                        0.5f, Setting::seed + 225);
-    const float hVariation = (n1 + 1.0f) * 0.5f;
-    const int flatPlateauH = std::clamp(100 + static_cast<int>(hVariation * 100.0f), 100, 280);
-
-    const float smoothDepth = pDepth * pDepth * (3.0f - 2.0f * pDepth);
-    int h = flatPlateauH;
-    constexpr float blendStart = 0.35f;
-
-    if (pDepth > blendStart)
-    {
-        // ── INNER ZONE: bukit + puncak ──────────────────────────────────
-        const float tBlend = (pDepth - blendStart) / (1.0f - blendStart);
-        const float tSmooth = tBlend * tBlend * (3.0f - 2.0f * tBlend);
-
-        // Lifted peaks: angkat valley antar dua bukit supaya tidak menjorok ke bawah
-        const float rawPeaks = std::max(0.0f, terrain.peaks);
-        const float liftedPeaks = 1.0f - (1.0f - rawPeaks) * (1.0f - rawPeaks * Setting::saddleFillStrength);
-
-        const float peakBlend = std::max(0.0f, (tBlend - Setting::mountainCoreThreshold) /
-                                               (1.0f - Setting::mountainCoreThreshold));
-        h += static_cast<int>(tSmooth * 60.0f) +
-             static_cast<int>(peakBlend * std::sqrt(liftedPeaks) * Setting::peakHeight);
-    }
-    else
-    {
-        // ── EDGE ZONE: tepi, thin dan bervariasi ─────────────────────────
-        h += static_cast<int>(terrain.erosion * 0.5f);
-
-        const float edgeFactor = 1.0f - (smoothDepth / 0.35f);
-        const float edgeSmooth = edgeFactor * edgeFactor;
-
-        const float undulation = FBMNoise::generate(
-            worldX * Setting::edgeUndulationScale, worldZ * Setting::edgeUndulationScale,
-            3, 0.55f, 1.0f, Setting::seed + 1500);
-        h += static_cast<int>(undulation * edgeSmooth * Setting::edgeUndulationAmp);
-
-        const float cliffRidge = RidgeNoise::generate(
-            worldX * Setting::edgeCliffScale, worldZ * Setting::edgeCliffScale,
-            2, 0.5f, 1.0f, Setting::seed + 1600);
-        const float cliffDrop = std::max(0.0f, 0.6f - cliffRidge);
-        h -= static_cast<int>(cliffDrop * edgeSmooth * Setting::edgeCliffDrop);
-
-        const float bump = FBMNoise::generate(
-            worldX * Setting::edgeBumpScale, worldZ * Setting::edgeBumpScale,
-            2, 0.5f, 1.0f, Setting::seed + 1700);
-        h += static_cast<int>(bump * edgeSmooth * Setting::edgeBumpAmp);
-    }
-
-    // MOUNTAIN MASSIF — gunung besar, hanya tumbuh di daratan cukup dalam
-    if (smoothDepth > 0.25f && terrain.mountainMassif > Setting::massifThreshold)
-    {
-        const float massifRaw = (terrain.mountainMassif - Setting::massifThreshold) /
-                                (1.0f - Setting::massifThreshold);
-        const float massifCurve = std::pow(massifRaw, Setting::massifSharpness);
-        const float depthGate = std::clamp((smoothDepth - 0.25f) / 0.75f, 0.0f, 1.0f);
-        h += static_cast<int>(massifCurve * depthGate * Setting::massifMaxHeight);
-    }
-
-    h = applyErosion(h, terrain);
-    h = std::clamp(h, flatPlateauH - 4, Chunk::HEIGHT - 2);
     chunk.heightMap[x][z] = h;
 
-    // Gunakan h final sebagai topHeight supaya bodyBottom selalu tracking surface aktual,
-    // bukan flatPlateauH yang tidak memperhitungkan undulation/bump/cliff di edge zone.
-    // pDepth raw (bukan smoothDepth) — konsisten dengan sampleBodyBottomAt dan isSolidAt.
-    const int bodyBottom = std::max(baseFloorY + 12, estimateBodyBottom(h, pDepth, worldX, worldZ));
+    // Body stays above hell, and the stem extends down to the hell floor so
+    // the continent foot stays connected instead of floating.
+    const int bodyBottom = std::max(minBodyBottomY(baseFloorY),
+                                    estimateBodyBottom(h, pDepth, worldX, worldZ));
 
     if (bodyBottom < h)
     {
@@ -260,34 +271,11 @@ void ContinentTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX
             chunk.blocks[x][y][z] = BlockType::Stone;
 
         const int stemTop = bodyBottom;
-        const int stemBottom = baseFloorY + 1;
-        const int stemHeight = stemTop - stemBottom;
-
-        if (stemHeight > 0)
+        const int stemBottom = stemBottomY(worldX, worldZ, baseFloorY);
+        for (int y = stemBottom; y < stemTop; ++y)
         {
-            for (int y = stemBottom; y < stemTop; ++y)
-            {
-                const float tNorm = static_cast<float>(y - stemBottom) / static_cast<float>(stemHeight);
-                const float midDist = std::abs(tNorm - 0.5f) * 2.0f;
-
-                constexpr float waistRatio = 0.55f;  // lebih besar = pinggang hourglass lebih lebar
-                const float shapeFactor = waistRatio + (1.0f - waistRatio) * (midDist * midDist);
-                const float baseRequiredDepth = 1.0f - shapeFactor * (1.0f - Setting::islandEdgeCutoff);
-
-                const float rockDetail =
-                    FBMNoise::generate(worldX * 0.05f + y * 0.15f, worldZ * 0.05f + y * 0.15f, 2, 0.5f, 0.5f,
-                                       Setting::seed + 777) * 0.07f;
-                const float verticalRidge =
-                    RidgeNoise::generate(static_cast<float>(worldX), static_cast<float>(worldZ + y * 2), 2, 0.5f, 0.03f,
-                                         Setting::seed + 888) * 0.04f;
-
-                const float finalThreshold = baseRequiredDepth + rockDetail - verticalRidge;
-
-                if (pDepth >= finalThreshold)
-                {
-                    chunk.blocks[x][y][z] = BlockType::Stone;
-                }
-            }
+            if (isStemSolidAt(worldX, worldZ, y, pDepth, stemBottom, stemTop))
+                chunk.blocks[x][y][z] = BlockType::Stone;
         }
     }
 }

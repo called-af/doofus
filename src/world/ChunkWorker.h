@@ -96,8 +96,9 @@ struct LODMeshResult
     int                tileX      = 0;
     int                tileZ      = 0;
     int                level      = 1;
-    std::vector<float> vertices;
-    uint32_t           generation = 0;
+    std::vector<float>        vertices;
+    std::vector<unsigned int> indices;
+    uint32_t                  generation = 0;
 };
 
 // 

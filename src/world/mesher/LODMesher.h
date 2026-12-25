@@ -20,12 +20,15 @@ struct LODColumn {
 
 class LODMesher {
 public:
-    static void build(const LODMeshRequest &req, std::vector<float> &outVertices);
+    static void build(const LODMeshRequest &req, std::vector<float> &outVertices,
+                      std::vector<unsigned int> &outIndices);
 
 private:
     // Phase 2: LOD 1 & 2 (Voxel blocky)
-    static void buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &outVertices);
+    static void buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &outVertices,
+                              std::vector<unsigned int> &outIndices);
 
     // Phase 3: LOD 3, 4, 5 (Analytical multi-span)
-    static void buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float> &outVertices);
+    static void buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float> &outVertices,
+                                   std::vector<unsigned int> &outIndices);
 };

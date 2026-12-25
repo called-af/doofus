@@ -10,6 +10,18 @@
 #include <vector>
 
 // Per-column precomputed cache (calculated once per chunk per column)
+// Everything the LOD mesher needs for one world column, sampled in one pass.
+// Avoids re-evaluating the same terrain/climate noise 3-4 times per column.
+struct TerrainColumnSample
+{
+    int   floorH = 0;      // hell floor top
+    int   contTop = 0;     // continent surface height (0 = no island)
+    int   contBot = 0;     // continent body bottom
+    float pDepth = 0.0f;   // smoothstep island depth (0=edge, 1=center)
+    BlockType hellSurface = BlockType::Air;
+    BlockType contSurface = BlockType::Air;
+};
+
 struct ColumnCache
 {
     TerrainSample terrain;  // noise sample (continentalness, plateau, etc.)
@@ -54,6 +66,9 @@ public:
     static int sampleHellFloorAt(int worldX, int worldZ);
     static int sampleContinentHeightAt(int worldX, int worldZ);
     static int sampleContinentBodyBottomAt(int worldX, int worldZ);
+
+    // One-pass column sampler used by the LOD mesher (single TerrainSampler hit)
+    static TerrainColumnSample sampleColumnAt(int worldX, int worldZ);
     static inline int estimateBodyBottom(int topHeight, float pDepth, int worldX = 0, int worldZ = 0)
     {
         return ContinentTerrain::estimateBodyBottom(topHeight, pDepth, worldX, worldZ);

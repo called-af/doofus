@@ -56,7 +56,6 @@ void Scene::init()
     blockUniforms.fogColor = glGetUniformLocation(shader->id, "fogColor");
     blockUniforms.fogStart = glGetUniformLocation(shader->id, "fogStart");
     blockUniforms.fogEnd = glGetUniformLocation(shader->id, "fogEnd");
-    blockUniforms.uTopColor = glGetUniformLocation(shader->id, "uTopColor");
     blockUniforms.uLightDir = glGetUniformLocation(shader->id, "uLightDir");
     blockUniforms.uLightColor = glGetUniformLocation(shader->id, "uLightColor");
     blockUniforms.uAmbientColor = glGetUniformLocation(shader->id, "uAmbientColor");
@@ -166,6 +165,18 @@ void Scene::update(float dt, SDL_Window *window)
     PhysicsSystem::update(playerTransform, playerRigidbody, world, dt);
 }
 
+glm::mat4 Scene::buildPlayerMatrix() const
+{
+    // Scale Blockbench model (77.16 units height) to 1.85 blocks tall
+    constexpr float modelScale = 1.85f / 77.16f;
+
+    glm::mat4 matrix = glm::translate(glm::mat4(1.0f), playerTransform.position);
+    // camera.yaw = -90 is forward (-Z). Rotate player model to face camera look direction
+    matrix = glm::rotate(matrix, glm::radians(-camera.yaw - 90.0f),
+                         glm::vec3(0.0f, 1.0f, 0.0f));
+    return glm::scale(matrix, glm::vec3(modelScale));
+}
+
 void Scene::render()
 {
 
@@ -207,17 +218,6 @@ void Scene::render()
     glm::mat4 rotationView = glm::mat4(glm::mat3(view));
 
     glm::mat4 invView = glm::inverse(rotationView);
-
-    /*
-        SKY
-    */
-
-    sky.shader->use();
-
-    glUniformMatrix4fv(skyUniforms.invProj, 1, GL_FALSE, glm::value_ptr(invProj));
-    glUniformMatrix4fv(skyUniforms.invView, 1, GL_FALSE, glm::value_ptr(invView));
-
-    sky.Render(top, hor, bot, sunDir, moonDir);
 
     /*
       WORLD (inside Scene::render())
@@ -272,7 +272,6 @@ void Scene::render()
     glUniform3f(blockUniforms.fogColor, hor.r, hor.g, hor.b);
     glUniform1f(blockUniforms.fogStart, Setting::getFogStart());
     glUniform1f(blockUniforms.fogEnd, Setting::getFogEnd());
-    glUniform3f(blockUniforms.uTopColor, top.r, top.g, top.b);
 
     glUniform3f(blockUniforms.uLightDir, activeLightDir.x, activeLightDir.y, activeLightDir.z);
     glUniform3f(blockUniforms.uLightColor, activeLightColor.r, activeLightColor.g, activeLightColor.b);
@@ -320,12 +319,7 @@ void Scene::render()
         playerShader->use();
 
         // Scale Blockbench model (77.16 units height) to 1.85 blocks tall
-        constexpr float modelScale = 1.85f / 77.16f;
-
-        glm::mat4 playerMatrix = glm::translate(glm::mat4(1.0f), playerTransform.position);
-        // camera.yaw = -90 is forward (-Z). Rotate player model to face camera look direction
-        playerMatrix = glm::rotate(playerMatrix, glm::radians(-camera.yaw - 90.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-        playerMatrix = glm::scale(playerMatrix, glm::vec3(modelScale));
+        glm::mat4 playerMatrix = buildPlayerMatrix();
 
         glUniformMatrix4fv(playerUniforms.model, 1, GL_FALSE, glm::value_ptr(playerMatrix));
         glUniformMatrix4fv(playerUniforms.view, 1, GL_FALSE, glm::value_ptr(view));
@@ -357,6 +351,33 @@ void Scene::render()
 
         glEnable(GL_CULL_FACE);
     }
+
+    // ─── Sky pass ────────────────────────────────────────────────────────
+    // Drawn after opaque geometry at the far plane: covered pixels fail the
+    // depth test, so the cloud FBM only shades visible sky.
+    const float cloudTime = (float)(SDL_GetTicks() / 1000.0) * Setting::cloudSpeed;
+    const float cloudCoverage = Setting::enableClouds ? Setting::cloudCoverage : 0.0f;
+
+    sky.shader->use();
+    glUniformMatrix4fv(skyUniforms.invProj, 1, GL_FALSE, glm::value_ptr(invProj));
+    glUniformMatrix4fv(skyUniforms.invView, 1, GL_FALSE, glm::value_ptr(invView));
+
+    SkyParams skyParams;
+    skyParams.topColor = top;
+    skyParams.horizonColor = hor;
+    skyParams.bottomColor = bot;
+    skyParams.sunDir = sunDir;
+    skyParams.moonDir = moonDir;
+    skyParams.lightDir = activeLightDir;
+    skyParams.lightColor = activeLightColor;
+    skyParams.ambientColor = activeAmbientColor;
+    skyParams.cameraPos = camera.position;
+    skyParams.time = cloudTime;
+    skyParams.cloudCoverage = cloudCoverage;
+    skyParams.cloudHeight = Setting::cloudHeight;
+    skyParams.renderDistance =
+        (float)Setting::renderDistance * (float)Chunk::SIZE;
+    sky.Render(skyParams);
 
     /*
         CROSSHAIR

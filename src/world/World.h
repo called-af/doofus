@@ -29,10 +29,6 @@ public:
               const Frustum& frustum, const glm::mat4& viewProjection,
               GLuint shaderID);
 
-    // Draw chunks for the shadow map pass without hash table lookups
-    void drawShadowChunks(const Frustum &lightFrustum, GLint uSpawnTimeLoc,
-                          int playerChunkX, int playerChunkZ, int maxDistance);
-
     // Draw all LOD tiles — called after draw() in Scene, with uIsLOD=1
     void drawLOD(const glm::vec3& cameraPos, const Frustum& frustum,
                  const glm::mat4& viewProjection, GLuint shaderID);

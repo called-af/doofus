@@ -25,6 +25,21 @@ namespace
         vertexBuffer.push_back(light);
     }
 
+    // Push indices for a quad made of 4 already-emitted vertices.
+    // Winding: (i0,i1,i2) and (i0,i2,i3).
+    inline void pushQuadIndices(std::vector<unsigned int> &indexBuffer,
+                                unsigned int base, unsigned int i0, unsigned int i1,
+                                unsigned int i2, unsigned int i3)
+    {
+        indexBuffer.push_back(base + i0);
+        indexBuffer.push_back(base + i1);
+        indexBuffer.push_back(base + i2);
+
+        indexBuffer.push_back(base + i0);
+        indexBuffer.push_back(base + i2);
+        indexBuffer.push_back(base + i3);
+    }
+
     // Select texture layer based on block type, axis (0=X, 1=Y, 2=Z), and face orientation
     inline int getTextureLayerForFace(BlockType blockType, int faceAxis, bool isBackFace)
     {
@@ -54,45 +69,48 @@ namespace
     }
 
     // Emit horizontal top quad facing +Y
-    void emitTopQuad(std::vector<float> &vertexBuffer, float minX, float maxX,
-                     float minZ, float maxZ, float y, BlockType blockType)
+    void emitTopQuad(std::vector<float> &vertexBuffer, std::vector<unsigned int> &indexBuffer,
+                     float minX, float maxX, float minZ, float maxZ, float y,
+                     BlockType blockType)
     {
         const float layer = (float)getTextureLayerForFace(blockType, 1, false);
         constexpr float light = 1.0f;
         const float u0 = minX, v0 = minZ;
         const float u1 = maxX, v1 = maxZ;
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 7);
 
-        // CCW: (p0, p1, p2) and (p0, p2, p3)
+        // CCW when seen from above
         pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light);
         pushVertex(vertexBuffer, maxX, y, maxZ, u1, v1, layer, light);
         pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light);
-
-        pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light);
-        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light);
         pushVertex(vertexBuffer, minX, y, minZ, u0, v0, layer, light);
+
+        pushQuadIndices(indexBuffer, base, 0, 1, 2, 3);
     }
 
     // Emit horizontal bottom quad facing -Y
-    void emitBottomQuad(std::vector<float> &vertexBuffer, float minX, float maxX,
-                        float minZ, float maxZ, float y, BlockType blockType)
+    void emitBottomQuad(std::vector<float> &vertexBuffer, std::vector<unsigned int> &indexBuffer,
+                        float minX, float maxX, float minZ, float maxZ, float y,
+                        BlockType blockType)
     {
         const float layer = (float)getTextureLayerForFace(blockType, 1, true);
         constexpr float light = 0.55f;
         const float u0 = minX, v0 = minZ;
         const float u1 = maxX, v1 = maxZ;
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 7);
 
-        // CCW looking from below (-Y): (p0, p3, p2) and (p0, p2, p1)
+        // CCW looking from below (-Y)
         pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light);
-        pushVertex(vertexBuffer, minX, y, minZ, u0, v0, layer, light);
-        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light);
-
-        pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light);
-        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light);
         pushVertex(vertexBuffer, maxX, y, maxZ, u1, v1, layer, light);
+        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light);
+        pushVertex(vertexBuffer, minX, y, minZ, u0, v0, layer, light);
+
+        pushQuadIndices(indexBuffer, base, 0, 3, 2, 1);
     }
 
     // Emit vertical quad along X plane (facing +X if !isBackFace, -X if isBackFace)
-    void emitSideQuadX(std::vector<float> &vertexBuffer, float x, float minY, float maxY,
+    void emitSideQuadX(std::vector<float> &vertexBuffer, std::vector<unsigned int> &indexBuffer,
+                       float x, float minY, float maxY,
                        float minZ, float maxZ, bool isBackFace, BlockType blockType)
     {
         if (minY >= maxY)
@@ -104,15 +122,13 @@ namespace
         constexpr float light = 0.80f;
         const float u0 = minZ, v0 = minY;
         const float u1 = maxZ, v1 = maxY;
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 7);
 
         if (!isBackFace)
         {
             // +X normal
             pushVertex(vertexBuffer, x, minY, minZ, u0, v0, layer, light);
             pushVertex(vertexBuffer, x, maxY, minZ, u0, v1, layer, light);
-            pushVertex(vertexBuffer, x, maxY, maxZ, u1, v1, layer, light);
-
-            pushVertex(vertexBuffer, x, minY, minZ, u0, v0, layer, light);
             pushVertex(vertexBuffer, x, maxY, maxZ, u1, v1, layer, light);
             pushVertex(vertexBuffer, x, minY, maxZ, u1, v0, layer, light);
         }
@@ -122,15 +138,88 @@ namespace
             pushVertex(vertexBuffer, x, minY, maxZ, u0, v0, layer, light);
             pushVertex(vertexBuffer, x, maxY, maxZ, u0, v1, layer, light);
             pushVertex(vertexBuffer, x, maxY, minZ, u1, v1, layer, light);
-
-            pushVertex(vertexBuffer, x, minY, maxZ, u0, v0, layer, light);
-            pushVertex(vertexBuffer, x, maxY, minZ, u1, v1, layer, light);
             pushVertex(vertexBuffer, x, minY, minZ, u1, v0, layer, light);
         }
+
+        pushQuadIndices(indexBuffer, base, 0, 1, 2, 3);
+    }
+
+    // Scan the hourglass stem that supports a continent body. Each detached solid
+    // vertical segment is appended to the column as its own span (bottom-up).
+    //
+    // expandStemSpanTop extends a detached span's top Y so it is not emitted as
+    // a zero-height run. buildVoxelLOD passes false because its emit already
+    // adds +stride; buildAnalyticalLOD passes true (emit uses the stored top).
+    //
+    // Returns the bottom Y the continent body should extend down to: the bottom
+    // of the topmost stem segment when it reaches the body (so pillar and body
+    // stay connected), otherwise the original contBot.
+    int scanHourglassStemSpans(int wx, int wz, int floorH, int contBot,
+                               int stride, bool expandStemSpanTop, float pDepth, LODColumn &col)
+    {
+        const int stemTop = contBot;
+        // Shared with voxel generation and collision: the stem reaches down to
+        // the hell floor so the continent foot stays connected.
+        const int stemBottom = ContinentTerrain::stemBottomY(wx, wz, floorH);
+        const int stemHeight = stemTop - stemBottom;
+
+        // Vertical sampling does not need to follow the (very coarse) horizontal
+        // LOD stride. At LOD4/5 stride is 8/16 blocks, which gave only 1-2
+        // samples for the whole stem and made most segments collapse to zero
+        // height (no side quads). Cap it so the pillar profile is kept.
+        const int vertStep = std::min(stride, 4);
+        const int spanTopExtend = expandStemSpanTop ? vertStep : 0;
+
+        int stemSpanBot = -1;
+        int stemSpanTop = -1;
+
+        if (stemHeight > 0)
+        {
+            auto isSolidSample = [&](int y)
+            {
+                return ContinentTerrain::isStemSolidAt(wx, wz, y, pDepth, stemBottom, stemTop);
+            };
+
+            for (int y = stemBottom; y < stemTop; y += vertStep)
+            {
+                if (isSolidSample(y))
+                {
+                    if (stemSpanBot == -1)
+                        stemSpanBot = y;
+                    stemSpanTop = y;
+                }
+                else if (stemSpanBot != -1)
+                {
+                    // Detached stem segment. Its top is extended to the next
+                    // sample boundary so a single solid sample still produces a
+                    // visible quad instead of a zero-height span.
+                    const int spanTop = std::min(stemSpanTop + spanTopExtend, stemTop);
+                    col.spans.push_back({spanTop, stemSpanBot, BlockType::Stone, true, true});
+                    stemSpanBot = -1;
+                    stemSpanTop = -1;
+                }
+            }
+
+            // Always test the topmost stem block too. Thin pillar tips (low
+            // pDepth islands) only exist in the last few blocks below the
+            // continent body and can fall between stride-spaced samples, which
+            // makes the whole pillar disappear at LOD3+.
+            const int topY = stemTop - 1;
+            if ((topY - stemBottom) % vertStep != 0 && isSolidSample(topY))
+            {
+                if (stemSpanBot == -1)
+                    stemSpanBot = topY;
+                stemSpanTop = topY;
+            }
+        }
+
+        const bool stemReachesContinent = stemSpanBot != -1 && stemSpanTop >= stemTop - vertStep;
+        return stemReachesContinent ? stemSpanBot : contBot;
     }
 
     // Emit vertical quad along Z plane (facing +Z if !isBackFace, -Z if isBackFace)
-    void emitSideQuadZ(std::vector<float> &vertexBuffer, float z, float minX, float maxX,
+    void emitSideQuadZ(std::vector<float> &vertexBuffer, std::vector<unsigned int> &indexBuffer,
+                       float z, float minX, float maxX,
                        float minY, float maxY, bool isBackFace, BlockType blockType)
     {
         if (minY >= maxY)
@@ -142,15 +231,13 @@ namespace
         constexpr float light = 0.70f;
         const float u0 = minX, v0 = minY;
         const float u1 = maxX, v1 = maxY;
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 7);
 
         if (!isBackFace)
         {
             // +Z normal
             pushVertex(vertexBuffer, maxX, minY, z, u0, v0, layer, light);
             pushVertex(vertexBuffer, maxX, maxY, z, u0, v1, layer, light);
-            pushVertex(vertexBuffer, minX, maxY, z, u1, v1, layer, light);
-
-            pushVertex(vertexBuffer, maxX, minY, z, u0, v0, layer, light);
             pushVertex(vertexBuffer, minX, maxY, z, u1, v1, layer, light);
             pushVertex(vertexBuffer, minX, minY, z, u1, v0, layer, light);
         }
@@ -160,25 +247,26 @@ namespace
             pushVertex(vertexBuffer, minX, minY, z, u0, v0, layer, light);
             pushVertex(vertexBuffer, minX, maxY, z, u0, v1, layer, light);
             pushVertex(vertexBuffer, maxX, maxY, z, u1, v1, layer, light);
-
-            pushVertex(vertexBuffer, minX, minY, z, u0, v0, layer, light);
-            pushVertex(vertexBuffer, maxX, maxY, z, u1, v1, layer, light);
             pushVertex(vertexBuffer, maxX, minY, z, u1, v0, layer, light);
         }
+
+        pushQuadIndices(indexBuffer, base, 0, 1, 2, 3);
     }
 
 } // anonymous namespace
 
-void LODMesher::build(const LODMeshRequest &req, std::vector<float> &outVertices)
+void LODMesher::build(const LODMeshRequest &req, std::vector<float> &outVertices,
+                      std::vector<unsigned int> &outIndices)
 {
     outVertices.clear();
+    outIndices.clear();
     if (req.level <= 2)
     {
-        buildVoxelLOD(req, outVertices);
+        buildVoxelLOD(req, outVertices, outIndices);
     }
     else
     {
-        buildAnalyticalLOD(req, outVertices);
+        buildAnalyticalLOD(req, outVertices, outIndices);
     }
 }
 
@@ -186,7 +274,8 @@ void LODMesher::build(const LODMeshRequest &req, std::vector<float> &outVertices
 //  Phase 2: LOD 1 & 2 (Voxel Blocky Mesher) — Fully Optimized
 // ─────────────────────────────────────────────────────────────────────────────
 
-void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &outVertices)
+void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &outVertices,
+                              std::vector<unsigned int> &outIndices)
 {
     const int level = std::clamp(req.level, 1, 2);
     const int covChunks = 1 << (level - 1); // 1 chunk (LOD1) or 2 chunks (LOD2)
@@ -197,86 +286,42 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
     const int baseWorldX = req.tileX * tileWidthBlocks;
     const int baseWorldZ = req.tileZ * tileWidthBlocks;
 
-    // Fast column scanner with zero redundant noise sampling
+    // Fast column scanner: one TerrainGenerator pass per column (no repeated
+    // TerrainSampler/climate/height queries).
     auto scanColumn = [&](int wx, int wz) -> LODColumn
     {
         LODColumn col;
-
-        const int floorH = TerrainGenerator::sampleHellFloorAt(wx, wz);
-        const int contH = TerrainGenerator::sampleContinentHeightAt(wx, wz);
-        const int contBot = (contH > 0) ? TerrainGenerator::sampleContinentBodyBottomAt(wx, wz) : 0;
+        const TerrainColumnSample s = TerrainGenerator::sampleColumnAt(wx, wz);
 
         // Tier 1 Hell Floor span: 0..floorH
-        BlockType hellType = TerrainGenerator::sampleBlockAt(wx, wz, floorH);
-        col.spans.push_back({floorH, 0, hellType, false, true});
+        col.spans.push_back({s.floorH, 0, s.hellSurface, false, true});
 
         // Tier 2 Continent + Hourglass stem
-        if (contH > 0 && contH >= contBot)
+        if (s.contTop > 0 && s.contTop >= s.contBot)
         {
-            const TerrainSample terrain = TerrainSampler::sample(wx, wz);
-            const float raw = (terrain.plateau - Setting::plateauThreshold) / (1.0f - Setting::plateauThreshold);
-            const float pClamped = std::clamp(raw, 0.0f, 1.0f);
-            const float pDepth = pClamped * pClamped * (3.0f - 2.0f * pClamped);
-
-            const int stemTop = contBot;
-            const int stemBottom = floorH + 1;
-            const int stemHeight = stemTop - stemBottom;
-
-            int stemSpanBot = -1;
-            int stemSpanTop = -1;
-
-            if (stemHeight > 0)
-            {
-                constexpr float waistRatio = 0.32f;
-                for (int y = stemBottom; y < stemTop; y += stride)
-                {
-                    const float tNorm = static_cast<float>(y - stemBottom) / static_cast<float>(stemHeight);
-                    const float midDist = std::abs(tNorm - 0.5f) * 2.0f;
-                    const float shapeFactor = waistRatio + (1.0f - waistRatio) * (midDist * midDist);
-                    const float baseRequiredDepth = 1.0f - shapeFactor * (1.0f - Setting::islandEdgeCutoff);
-
-                    const float rockDetail = FBMNoise::generate(wx * 0.05f + y * 0.15f, wz * 0.05f + y * 0.15f, 2, 0.5f, 0.5f, Setting::seed + 777) * 0.07f;
-                    const float verticalRidge = RidgeNoise::generate(static_cast<float>(wx), static_cast<float>(wz + y * 2), 2, 0.5f, 0.03f, Setting::seed + 888) * 0.04f;
-
-                    if (pDepth >= baseRequiredDepth + rockDetail - verticalRidge)
-                    {
-                        if (stemSpanBot == -1)
-                            stemSpanBot = y;
-                        stemSpanTop = y;
-                    }
-                    else if (stemSpanBot != -1)
-                    {
-                        // Stem detached segment
-                        col.spans.push_back({stemSpanTop, stemSpanBot, BlockType::Stone, true, true});
-                        stemSpanBot = -1;
-                        stemSpanTop = -1;
-                    }
-                }
-            }
-
-            int finalContinentBot = (stemSpanTop == stemTop - 1 || stemSpanTop >= stemTop - stride) && stemSpanBot != -1 ? stemSpanBot : contBot;
-            BlockType contType = TerrainGenerator::sampleBlockAt(wx, wz, contH);
-            col.spans.push_back({contH, finalContinentBot, contType, true, true});
+            const int finalContinentBot =
+                scanHourglassStemSpans(wx, wz, s.floorH, s.contBot, stride, false, s.pDepth, col);
+            col.spans.push_back({s.contTop, finalContinentBot, s.contSurface, true, true});
         }
 
         return col;
     };
 
-    // Scan all 16x16 columns in this tile
+    // Pre-sample the tile once. Columns are referenced instead of copied, so
+    // no per-query allocation happens. Tile borders emit a full wall and never
+    // read the neighbouring column, so no outside ring is needed.
     LODColumn grid[GRID_SIZE][GRID_SIZE];
-    for (int lx = 0; lx < GRID_SIZE; ++lx)
+    for (int gx = 0; gx < GRID_SIZE; ++gx)
     {
-        for (int lz = 0; lz < GRID_SIZE; ++lz)
+        for (int gz = 0; gz < GRID_SIZE; ++gz)
         {
-            grid[lx][lz] = scanColumn(baseWorldX + lx * stride, baseWorldZ + lz * stride);
+            grid[gx][gz] = scanColumn(baseWorldX + gx * stride, baseWorldZ + gz * stride);
         }
     }
 
-    auto getNeighbor = [&](int gx, int gz) -> LODColumn
+    auto cellAt = [&](int gx, int gz) -> const LODColumn &
     {
-        if (gx >= 0 && gx < GRID_SIZE && gz >= 0 && gz < GRID_SIZE)
-            return grid[gx][gz];
-        return scanColumn(baseWorldX + gx * stride, baseWorldZ + gz * stride);
+        return grid[gx][gz];
     };
 
     // Emit faces for all columns
@@ -290,14 +335,9 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
             const float minZ = static_cast<float>(baseWorldZ + lz * stride);
             const float maxZ = minZ + static_cast<float>(stride);
 
-            const LODColumn &col = grid[lx][lz];
+            const LODColumn &col = cellAt(lx, lz);
             if (col.spans.empty())
                 continue;
-
-            const LODColumn nNX = getNeighbor(lx - 1, lz);
-            const LODColumn nPX = getNeighbor(lx + 1, lz);
-            const LODColumn nNZ = getNeighbor(lx, lz - 1);
-            const LODColumn nPZ = getNeighbor(lx, lz + 1);
 
             for (const auto &span : col.spans)
             {
@@ -306,9 +346,8 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
 
                 // Force a complete wall on the actual tile boundary.
                 //
-                // At a real tile boundary we must not trust the synthetic neighbor
-                // generated by getNeighbor(). The adjacent tile may be using a
-                // different LOD/stride.
+                // At a real tile boundary we must not trust the sampled border
+                // column. The adjacent tile may be using a different LOD/stride.
                 //
                 // Full wall guarantees that the LOD transition has overlapping
                 // geometry instead of relying on neighbor coverage.
@@ -329,6 +368,7 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                     {
                         emitSideQuadX(
                             outVertices,
+                            outIndices,
                             borderCoord,
                             botY,
                             topY,
@@ -341,6 +381,7 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                     {
                         emitSideQuadZ(
                             outVertices,
+                            outIndices,
                             borderCoord,
                             minX,
                             maxX,
@@ -352,13 +393,13 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                 };
 
                 // Top quad
-                emitTopQuad(outVertices, minX, maxX, minZ, maxZ, topY, span.surfaceType);
+                emitTopQuad(outVertices, outIndices, minX, maxX, minZ, maxZ, topY, span.surfaceType);
 
                 // Bottom quad (for floating continent bodies)
                 if (span.needsBottomCap)
                 {
                     BlockType botType = (span.bottomY >= 270) ? BlockType::Stone : BlockType::Stone;
-                    emitBottomQuad(outVertices, minX, maxX, minZ, maxZ, botY, botType);
+                    emitBottomQuad(outVertices, outIndices, minX, maxX, minZ, maxZ, botY, botType);
                 }
 
                 // Helper to emit exposed vertical side faces
@@ -375,9 +416,9 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                         float y1 = static_cast<float>(eTop + stride);
                         BlockType sideType = (eTop >= 270) ? BlockType::Stone : ((eTop <= Setting::hellCanyonRimY) ? BlockType::Basalt : BlockType::Stone);
                         if (isXAxis)
-                            emitSideQuadX(outVertices, borderCoord, y0, y1, minZ, maxZ, isBackFace, sideType);
+                            emitSideQuadX(outVertices, outIndices, borderCoord, y0, y1, minZ, maxZ, isBackFace, sideType);
                         else
-                            emitSideQuadZ(outVertices, borderCoord, minX, maxX, y0, y1, isBackFace, sideType);
+                            emitSideQuadZ(outVertices, outIndices, borderCoord, minX, maxX, y0, y1, isBackFace, sideType);
                     };
 
                     for (int y = span.bottomY; y <= span.topY; y += stride)
@@ -419,7 +460,7 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                 }
                 else
                 {
-                    emitSideAgainstNeighbor(nNX, minX, true, true);
+                    emitSideAgainstNeighbor(cellAt(lx - 1, lz), minX, true, true);
                 }
 
                 // +X
@@ -429,7 +470,7 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                 }
                 else
                 {
-                    emitSideAgainstNeighbor(nPX, maxX, true, false);
+                    emitSideAgainstNeighbor(cellAt(lx + 1, lz), maxX, true, false);
                 }
 
                 // -Z
@@ -439,7 +480,7 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                 }
                 else
                 {
-                    emitSideAgainstNeighbor(nNZ, minZ, false, true);
+                    emitSideAgainstNeighbor(cellAt(lx, lz - 1), minZ, false, true);
                 }
 
                 // +Z
@@ -449,7 +490,7 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                 }
                 else
                 {
-                    emitSideAgainstNeighbor(nPZ, maxZ, false, false);
+                    emitSideAgainstNeighbor(cellAt(lx, lz + 1), maxZ, false, false);
                 }
             }
         }
@@ -460,7 +501,8 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
 //  Phase 3: LOD 3, 4, 5 (Analytical Multi-Span Mesher) — Fully Optimized
 // ─────────────────────────────────────────────────────────────────────────────
 
-void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float> &outVertices)
+void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float> &outVertices,
+                                   std::vector<unsigned int> &outIndices)
 {
     const int level = std::clamp(req.level, 3, 5);
     const int covChunks = 1 << (level - 1); // LOD3: 4 chunks, LOD4: 8 chunks, LOD5: 16 chunks
@@ -477,42 +519,40 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
     auto sampleAnalyticalColumn = [&](int wx, int wz) -> LODColumn
     {
         LODColumn col;
+        const TerrainColumnSample s = TerrainGenerator::sampleColumnAt(wx, wz);
 
         // 1. Tier 1: Hell Floor
-        const int hellTop = TerrainGenerator::sampleHellFloorAt(wx, wz);
-        const BlockType hellType = TerrainGenerator::sampleBlockAt(wx, wz, hellTop);
-        col.spans.push_back({hellTop, 0, hellType, false, true});
+        col.spans.push_back({s.floorH, 0, s.hellSurface, false, true});
 
-        // 2. Tier 2: Continent (Plateau Body Slab, skipping hourglass stem)
-        const int contTop = TerrainGenerator::sampleContinentHeightAt(wx, wz);
-        if (contTop > 0)
+        // 2. Tier 2: Continent (Plateau Body Slab) + Hourglass stem pillars
+        if (s.contTop > 0 && s.contTop >= s.contBot)
         {
-            const int contBot = TerrainGenerator::sampleContinentBodyBottomAt(wx, wz);
-            if (contTop >= contBot)
-            {
-                const BlockType contType = TerrainGenerator::sampleBlockAt(wx, wz, contTop);
-                col.spans.push_back({contTop, contBot, contType, true, true});
-            }
+            // Analytical spans are emitted with their stored top Y directly
+            // (no extra stride), so detached stem runs must already carry
+            // their full height. buildVoxelLOD adds stride at emit time and
+            // passes false here.
+            const int finalContinentBot =
+                scanHourglassStemSpans(wx, wz, s.floorH, s.contBot, stride, true, s.pDepth, col);
+            col.spans.push_back({s.contTop, finalContinentBot, s.contSurface, true, true});
         }
 
         return col;
     };
 
-    // Pre-sample grid of 16x16 columns
+    // Pre-sample the tile once (no per-query copies). Borders emit a full wall,
+    // so the neighbouring column is never read outside the tile.
     LODColumn grid[GRID_SIZE][GRID_SIZE];
-    for (int lx = 0; lx < GRID_SIZE; ++lx)
+    for (int gx = 0; gx < GRID_SIZE; ++gx)
     {
-        for (int lz = 0; lz < GRID_SIZE; ++lz)
+        for (int gz = 0; gz < GRID_SIZE; ++gz)
         {
-            grid[lx][lz] = sampleAnalyticalColumn(baseWorldX + lx * stride, baseWorldZ + lz * stride);
+            grid[gx][gz] = sampleAnalyticalColumn(baseWorldX + gx * stride, baseWorldZ + gz * stride);
         }
     }
 
-    auto getNeighbor = [&](int gx, int gz) -> LODColumn
+    auto cellAt = [&](int gx, int gz) -> const LODColumn &
     {
-        if (gx >= 0 && gx < GRID_SIZE && gz >= 0 && gz < GRID_SIZE)
-            return grid[gx][gz];
-        return sampleAnalyticalColumn(baseWorldX + gx * stride, baseWorldZ + gz * stride);
+        return grid[gx][gz];
     };
 
     // Emit top caps, bottom caps, and connecting skirts with clamping
@@ -526,14 +566,9 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
             const float minZ = static_cast<float>(baseWorldZ + lz * stride);
             const float maxZ = minZ + static_cast<float>(stride);
 
-            const LODColumn &col = grid[lx][lz];
+            const LODColumn &col = cellAt(lx, lz);
             if (col.spans.empty())
                 continue;
-
-            const LODColumn nNX = getNeighbor(lx - 1, lz);
-            const LODColumn nPX = getNeighbor(lx + 1, lz);
-            const LODColumn nNZ = getNeighbor(lx, lz - 1);
-            const LODColumn nPZ = getNeighbor(lx, lz + 1);
 
             for (const auto &span : col.spans)
             {
@@ -562,6 +597,7 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                     {
                         emitSideQuadX(
                             outVertices,
+                            outIndices,
                             borderCoord,
                             botY,
                             topY,
@@ -574,6 +610,7 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                     {
                         emitSideQuadZ(
                             outVertices,
+                            outIndices,
                             borderCoord,
                             minX,
                             maxX,
@@ -585,35 +622,32 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                 };
 
                 // Top Cap
-                emitTopQuad(outVertices, minX, maxX, minZ, maxZ, topY, span.surfaceType);
+                emitTopQuad(outVertices, outIndices, minX, maxX, minZ, maxZ, topY, span.surfaceType);
 
                 // Bottom Cap (for floating continent tiers)
                 if (span.needsBottomCap)
                 {
                     BlockType botType = (span.bottomY >= 270) ? BlockType::Stone : BlockType::Stone;
-                    emitBottomQuad(outVertices, minX, maxX, minZ, maxZ, botY, botType);
+                    emitBottomQuad(outVertices, outIndices, minX, maxX, minZ, maxZ, botY, botType);
                 }
 
                 // Helper to emit watertight skirts against neighbor
                 auto emitSkirtsAgainstNeighbor = [&](const LODColumn &nCol, float borderCoord, bool isXAxis, bool isBackFace)
                 {
+                    // Match the neighbour span with the largest vertical overlap.
+                    // Picking the first span blindly breaks once a column also
+                    // carries hourglass stem segments (hell floor / stem / body
+                    // would all be treated as the same tier).
                     const LODSpan *matchingSpan = nullptr;
+                    int bestOverlap = 0;
                     for (const auto &nSpan : nCol.spans)
                     {
-                        if (span.bottomY == 0 && nSpan.bottomY == 0)
+                        const int overlap = std::min(span.topY, nSpan.topY) -
+                                            std::max(span.bottomY, nSpan.bottomY);
+                        if (overlap > bestOverlap)
                         {
+                            bestOverlap = overlap;
                             matchingSpan = &nSpan;
-                            break;
-                        }
-                        else if (span.bottomY > 0 && span.topY < 270 && nSpan.bottomY > 0 && nSpan.topY < 270)
-                        {
-                            matchingSpan = &nSpan;
-                            break;
-                        }
-                        else if (span.bottomY >= 270 && nSpan.bottomY >= 270)
-                        {
-                            matchingSpan = &nSpan;
-                            break;
                         }
                     }
 
@@ -624,9 +658,9 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                             const int dropY = std::max(matchingSpan->topY, span.topY - kMaxWallDrop);
                             BlockType sideType = (span.topY >= 270) ? BlockType::Stone : ((span.topY <= Setting::hellCanyonRimY) ? BlockType::Basalt : BlockType::Stone);
                             if (isXAxis)
-                                emitSideQuadX(outVertices, borderCoord, static_cast<float>(dropY), topY, minZ, maxZ, isBackFace, sideType);
+                                emitSideQuadX(outVertices, outIndices, borderCoord, static_cast<float>(dropY), topY, minZ, maxZ, isBackFace, sideType);
                             else
-                                emitSideQuadZ(outVertices, borderCoord, minX, maxX, static_cast<float>(dropY), topY, isBackFace, sideType);
+                                emitSideQuadZ(outVertices, outIndices, borderCoord, minX, maxX, static_cast<float>(dropY), topY, isBackFace, sideType);
                         }
 
                         if (span.needsBottomCap && span.bottomY < matchingSpan->bottomY)
@@ -634,9 +668,9 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                             const int riseY = std::min(matchingSpan->bottomY, span.bottomY + kMaxWallDrop);
                             BlockType sideType = (span.bottomY >= 270) ? BlockType::Stone : BlockType::Stone;
                             if (isXAxis)
-                                emitSideQuadX(outVertices, borderCoord, botY, static_cast<float>(riseY), minZ, maxZ, isBackFace, sideType);
+                                emitSideQuadX(outVertices, outIndices, borderCoord, botY, static_cast<float>(riseY), minZ, maxZ, isBackFace, sideType);
                             else
-                                emitSideQuadZ(outVertices, borderCoord, minX, maxX, botY, static_cast<float>(riseY), isBackFace, sideType);
+                                emitSideQuadZ(outVertices, outIndices, borderCoord, minX, maxX, botY, static_cast<float>(riseY), isBackFace, sideType);
                         }
                     }
                     else
@@ -644,9 +678,9 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                         const int dropY = std::max(span.bottomY, span.topY - kMaxWallDrop);
                         BlockType sideType = (span.bottomY >= 270) ? BlockType::Stone : BlockType::Stone;
                         if (isXAxis)
-                            emitSideQuadX(outVertices, borderCoord, static_cast<float>(dropY), topY, minZ, maxZ, isBackFace, sideType);
+                            emitSideQuadX(outVertices, outIndices, borderCoord, static_cast<float>(dropY), topY, minZ, maxZ, isBackFace, sideType);
                         else
-                            emitSideQuadZ(outVertices, borderCoord, minX, maxX, static_cast<float>(dropY), topY, isBackFace, sideType);
+                            emitSideQuadZ(outVertices, outIndices, borderCoord, minX, maxX, static_cast<float>(dropY), topY, isBackFace, sideType);
                     }
                 };
 
@@ -657,7 +691,7 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                 }
                 else
                 {
-                    emitSkirtsAgainstNeighbor(nNX, minX, true, true);
+                    emitSkirtsAgainstNeighbor(cellAt(lx - 1, lz), minX, true, true);
                 }
 
                 // +X
@@ -667,7 +701,7 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                 }
                 else
                 {
-                    emitSkirtsAgainstNeighbor(nPX, maxX, true, false);
+                    emitSkirtsAgainstNeighbor(cellAt(lx + 1, lz), maxX, true, false);
                 }
 
                 // -Z
@@ -677,7 +711,7 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                 }
                 else
                 {
-                    emitSkirtsAgainstNeighbor(nNZ, minZ, false, true);
+                    emitSkirtsAgainstNeighbor(cellAt(lx, lz - 1), minZ, false, true);
                 }
 
                 // +Z
@@ -687,7 +721,7 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                 }
                 else
                 {
-                    emitSkirtsAgainstNeighbor(nPZ, maxZ, false, false);
+                    emitSkirtsAgainstNeighbor(cellAt(lx, lz + 1), maxZ, false, false);
                 }
             }
         }

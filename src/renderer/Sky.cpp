@@ -15,6 +15,20 @@ Sky::~Sky() {
 void Sky::Init() {
   shader = new Shader("assets/shaders/sky.vert", "assets/shaders/sky.frag");
 
+  locTopColor = glGetUniformLocation(shader->id, "uTopColor");
+  locHorizonColor = glGetUniformLocation(shader->id, "uHorizonColor");
+  locBottomColor = glGetUniformLocation(shader->id, "uBottomColor");
+  locSunDir = glGetUniformLocation(shader->id, "uSunDir");
+  locMoonDir = glGetUniformLocation(shader->id, "uMoonDir");
+  locCameraPos = glGetUniformLocation(shader->id, "uCameraPos");
+  locTime = glGetUniformLocation(shader->id, "uTime");
+  locLightDir = glGetUniformLocation(shader->id, "uLightDir");
+  locLightColor = glGetUniformLocation(shader->id, "uLightColor");
+  locAmbientColor = glGetUniformLocation(shader->id, "uAmbientColor");
+  locCloudCoverage = glGetUniformLocation(shader->id, "uCloudCoverage");
+  locCloudHeight = glGetUniformLocation(shader->id, "uCloudHeight");
+  locRenderDistance = glGetUniformLocation(shader->id, "uRenderDistance");
+
   setupMesh();
 }
 
@@ -34,23 +48,37 @@ void Sky::setupMesh() {
   glBindVertexArray(0);
 }
 
-void Sky::Render(const glm::vec3 &topColor, const glm::vec3 &horizonColor,
-                 const glm::vec3 &bottomColor, const glm::vec3 &sunDir,
-                 const glm::vec3 &moonDir) {
+void Sky::Render(const SkyParams &p) {
+  // Sky quad sits at the far plane. Depth test rejects all pixels already
+  // covered by opaque terrain/player, so the cloud shader only runs on actual
+  // sky pixels instead of shading the whole screen and being overdrawn.
   glDepthMask(GL_FALSE);
-  glDisable(GL_DEPTH_TEST);
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LEQUAL);
 
   shader->use();
 
-  shader->setVec3("uTopColor", topColor);
-  shader->setVec3("uHorizonColor", horizonColor);
-  shader->setVec3("uBottomColor", bottomColor);
-  shader->setVec3("uSunDir", sunDir);
-  shader->setVec3("uMoonDir", moonDir);
+  glUniform3f(locTopColor, p.topColor.r, p.topColor.g, p.topColor.b);
+  glUniform3f(locHorizonColor, p.horizonColor.r, p.horizonColor.g,
+              p.horizonColor.b);
+  glUniform3f(locBottomColor, p.bottomColor.r, p.bottomColor.g,
+              p.bottomColor.b);
+  glUniform3f(locSunDir, p.sunDir.x, p.sunDir.y, p.sunDir.z);
+  glUniform3f(locMoonDir, p.moonDir.x, p.moonDir.y, p.moonDir.z);
+
+  glUniform3f(locCameraPos, p.cameraPos.x, p.cameraPos.y, p.cameraPos.z);
+  glUniform1f(locTime, p.time);
+  glUniform3f(locLightDir, p.lightDir.x, p.lightDir.y, p.lightDir.z);
+  glUniform3f(locLightColor, p.lightColor.r, p.lightColor.g, p.lightColor.b);
+  glUniform3f(locAmbientColor, p.ambientColor.r, p.ambientColor.g,
+              p.ambientColor.b);
+  glUniform1f(locCloudCoverage, p.cloudCoverage);
+  glUniform1f(locCloudHeight, p.cloudHeight);
+  glUniform1f(locRenderDistance, p.renderDistance);
 
   glBindVertexArray(VAO);
   glDrawArrays(GL_TRIANGLES, 0, 6);
 
-  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LESS);
   glDepthMask(GL_TRUE);
 }

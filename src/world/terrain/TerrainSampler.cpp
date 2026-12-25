@@ -3,6 +3,7 @@
 #include "../noise/FBMNoise.h"
 #include "../noise/RidgeNoise.h"
 #include "../noise/CellularNoise.h"
+#include "../noise/Noise.h"
 
 #include <algorithm>
 #include <cmath>
@@ -43,13 +44,45 @@ TerrainSample TerrainSampler::sample(int worldX, int worldZ)
     terrain.river = std::abs(FBMNoise::generate(
         worldX, worldZ, 3, 0.5f, Setting::riverScale, Setting::seed + 300));
 
+    //  CLIFF EROSION MASK
+    //  Rough FBM noise to break cliff edges so they are not perfectly flat.
+    //  Value range 0.0 to 1.0: used to shift terrace boundaries per column.
+    //  Also reused below for the rough coastline perturbation so no extra
+    //  heavy FBM taps are needed there.
+    terrain.cliffMask =
+        (FBMNoise::generate(worldX, worldZ, 3, 0.7f,
+                            Setting::cliffErosionScale, Setting::seed + 800) +
+         1.0f) *
+        0.5f;
+
     //  PLATEAU MASK
     //  Large-scale ridge noise — high at plateau tops, approaching 0
     //  at edges and valleys. Determines the location and shape of plateaus.
     //  Low frequency = wide and massive plateaus.
-    terrain.plateau = RidgeNoise::generate(
+    const float rawPlateau = RidgeNoise::generate(
         worldX, worldZ, 4, 0.6f,
         Setting::plateauScale, Setting::seed + 600);
+
+    // Rough, irregular coastline: only perturb the contour band around the
+    // threshold so interiors and mountain placement stay stable. Reuse the
+    // already-sampled cliffMask + one cheap interpolated noise tap.
+    float plateau = rawPlateau;
+    const float edgeDist = std::abs(rawPlateau - Setting::plateauThreshold);
+    if (edgeDist < Setting::continentEdgeRoughRange)
+    {
+        float edgeMask = 1.0f - edgeDist / Setting::continentEdgeRoughRange;
+        edgeMask = edgeMask * edgeMask * (3.0f - 2.0f * edgeMask);
+
+        const float bays = terrain.cliffMask * 2.0f - 1.0f;
+        const float nicks = Noise::smooth(
+            worldX * Setting::continentEdgeFineScale,
+            worldZ * Setting::continentEdgeFineScale,
+            Setting::seed + 620);
+
+        plateau += edgeMask * (bays * Setting::continentEdgeRoughAmp +
+                               nicks * Setting::continentEdgeFineAmp);
+    }
+    terrain.plateau = plateau;
 
     //  PILLAR RIDGE
     //  Rougher ridge noise at higher frequency than plateau noise.
@@ -57,15 +90,6 @@ TerrainSample TerrainSampler::sample(int worldX, int worldZ)
     terrain.pillar = RidgeNoise::generate(
         worldX, worldZ, 3, 0.5f,
         Setting::pillarScale, Setting::seed + 700);
-
-    //  CLIFF EROSION MASK
-    //  Rough FBM noise to break cliff edges so they are not perfectly flat.
-    //  Value range 0.0 to 1.0: used to shift terrace boundaries per column.
-    terrain.cliffMask =
-        (FBMNoise::generate(worldX, worldZ, 3, 0.7f,
-                            Setting::cliffErosionScale, Setting::seed + 800) +
-         1.0f) *
-        0.5f;
 
     // ─────────────────────────────────────────
     //  DOMAIN WARP

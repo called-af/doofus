@@ -110,9 +110,59 @@ BlockType TerrainGenerator::sampleBlockAt(int worldX, int worldZ, int surfaceHei
     return BiomeManager::blendedTopBlock(blend, worldX, worldZ);
 }
 
+TerrainColumnSample
+TerrainGenerator::sampleColumnAt(int worldX, int worldZ)
+{
+    TerrainColumnSample col;
+
+    // Single pass over the expensive samplers. TerrainSampler is hit once and
+    // its result is reused for height, body bottom and biome selection.
+    const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
+
+    const float raw = (terrain.plateau - Setting::plateauThreshold) /
+                      (1.0f - Setting::plateauThreshold);
+    const float pRaw = std::clamp(raw, 0.0f, 1.0f);
+    col.pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
+
+    col.floorH = HellTerrain::sampleFloorHeight(worldX, worldZ);
+
+    // Climate + biome blend are only needed when a surface actually uses them,
+    // and are shared between the hell and continent surfaces.
+    bool haveBlend = false;
+    BiomeBlend blend{};
+    auto getBlend = [&]() -> const BiomeBlend &
+    {
+        if (!haveBlend)
+        {
+            const ClimateSample climate = ClimateSampler::sample(worldX, worldZ);
+            blend = BiomeManager::getBlend(terrain, climate, col.pDepth);
+            haveBlend = true;
+        }
+        return blend;
+    };
+
+    col.hellSurface = (col.floorH <= Setting::hellCanyonRimY)
+                          ? HellTerrain::sampleBlock(worldX, worldZ, col.floorH)
+                          : BiomeManager::blendedTopBlock(getBlend(), worldX, worldZ);
+
+    col.contTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
+    if (col.contTop > 0)
+    {
+        // Reuse contTop instead of letting sampleBodyBottomAt() resample the
+        // surface height a second time. minBodyBottomY matches the voxel
+        // generator's body floor clamp.
+        col.contBot = std::max(ContinentTerrain::minBodyBottomY(col.floorH),
+                               ContinentTerrain::estimateBodyBottom(col.contTop, col.pDepth,
+                                                                    worldX, worldZ));
+        if (col.contTop >= col.contBot)
+            col.contSurface = BiomeManager::blendedTopBlock(getBlend(), worldX, worldZ);
+    }
+
+    return col;
+}
+
 bool TerrainGenerator::isSolidAt(int worldX, int worldZ, int y)
 {
-
     // Hell Underworld & Canyon Floor
     int baseFloorY = sampleHellFloorAt(worldX, worldZ);
     if (y <= baseFloorY)
@@ -234,19 +284,21 @@ void TerrainGenerator::generateCaves(Chunk &chunk, const ColumnGrid &cache)
 
             for (int y = 5; y < caveMax; ++y)
             {
+                // Skip columns that cannot be carved: air is already empty and
+                // without a vertical stone neighbour the carve is a no-op.
+                if (chunk.blocks[x][y][z] == BlockType::Air)
+                    continue;
+                const bool hasNeighborStone =
+                    (y > 0 && chunk.blocks[x][y - 1][z] == BlockType::Stone) ||
+                    (y < Chunk::HEIGHT - 1 &&
+                     chunk.blocks[x][y + 1][z] == BlockType::Stone);
+                if (!hasNeighborStone)
+                    continue;
+
                 const float cave = FBMNoise::generate(worldX + y * 2, worldZ + y * 2, 3,
                                                       0.5f, 0.045f, Setting::seed);
-
                 if (cave > 0.72f)
-                {
-                    const bool hasNeighborStone =
-                        (y > 0 && chunk.blocks[x][y - 1][z] == BlockType::Stone) ||
-                        (y < Chunk::HEIGHT - 1 &&
-                         chunk.blocks[x][y + 1][z] == BlockType::Stone);
-
-                    if (hasNeighborStone)
-                        chunk.blocks[x][y][z] = BlockType::Air;
-                }
+                    chunk.blocks[x][y][z] = BlockType::Air;
             }
         }
     }

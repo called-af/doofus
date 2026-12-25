@@ -41,6 +41,9 @@ private:
   std::unique_ptr<Model> playerModel;
   std::unique_ptr<Shader> playerShader;
 
+  // World-space matrix used for the player model.
+  glm::mat4 buildPlayerMatrix() const;
+
   PlayerController playerController;
   TransformComponent playerTransform;
   RigidbodyComponent playerRigidbody;
@@ -54,7 +57,6 @@ private:
     GLint fogColor = -1;
     GLint fogStart = -1;
     GLint fogEnd = -1;
-    GLint uTopColor = -1;
     GLint uLightDir = -1;
     GLint uLightColor = -1;
     GLint uAmbientColor = -1;

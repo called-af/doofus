@@ -107,13 +107,14 @@ public:
   // Maximum chunk meshes dispatched per frame (prevents hitching)
   static inline int maxMeshDispatchPerFrame = 6;
 
-  // SHADOW
+  // CLOUDS
 
-  static inline int shadowDistance = 14;
-  static inline bool enableShadows = true;
-
-  // 2048 gives crisp, accurate high-fidelity shadows for player, entities, and blocks
-  static int shadowMapSize() { return 2048; }
+  static inline bool enableClouds = true;
+  static inline float cloudCoverage = 0.55f;  // 0 = clear, 1 = overcast
+  // Smooth cloud deck is a single flat sheet, so only the base height matters.
+  // Detail octaves and the horizon fade scale with Setting::renderDistance.
+  static inline float cloudHeight = 420.0f;   // world Y of the cloud sheet
+  static inline float cloudSpeed = 1.0f;      // wind animation multiplier
 
   // WORLD HEIGHT
 
@@ -168,8 +169,8 @@ public:
   static constexpr float biomeBlendNoiseScale = 0.12f;
 
   // Di tepi island (pDepth < edgePlainsDepth), weight plains di-boost ke 1
-  // pDepth range 0..1 (0=tepi, 1=tengah). 0.35 = zona edge di schemata lama
-  static constexpr float edgePlainsDepth = 0.35f;
+  // pDepth range 0..1 (0=tepi, 1=tengah). Mengikuti batas zona edge terrain.
+  static constexpr float edgePlainsDepth = 0.50f;
 
   // CONTINENTALNESS
 
@@ -206,9 +207,9 @@ public:
 
   //  PLATEAU — primary control for island shape
 
-  static constexpr float plateauScale = 0.00055f;  // lebih kecil = plateau lebih lebar
+  static constexpr float plateauScale = 0.00048f;  // lebih kecil = plateau lebih lebar
   // Low threshold so the island is wide from the start
-  static constexpr float plateauThreshold = 0.42f;  // lebih rendah = lebih banyak area jadi daratan
+  static constexpr float plateauThreshold = 0.38f;  // lebih rendah = lebih banyak area jadi daratan
 
   static constexpr int plateauBaseHeight = 85;
   static constexpr int plateauHeight = 70;  // lebih tinggi dari 45
@@ -229,7 +230,7 @@ public:
 
   // Island
   static constexpr float islandCorePillarThreshold = 0.40f;
-  static constexpr float islandEdgeCutoff = 0.08f;  // lebih rendah = tepi pulau lebih lebar
+  static constexpr float islandEdgeCutoff = 0.02f;  // lebih rendah = tepi pulau lebih lebar
   static constexpr int islandFloorGuard = 22;
 
   // ISLAND (cellular placement)
@@ -281,11 +282,32 @@ public:
   // Noise kecil untuk bump/tonjolan acak di tepi
   static constexpr float edgeBumpScale = 0.025f;
   static constexpr int edgeBumpAmp = 14;
+  // Crag & fracture: bikin pinggir continent pecah-pecah, nggak mulus.
+  // Crag pakai satu tap value-noise murah, fracture reuse bump/undulation.
+  static constexpr float edgeCragScale = 0.045f;
+  static constexpr int edgeCragAmp = 18;
+  static constexpr int edgeFractureAmp = 8;
+
+  // CONTINENT EDGE ROUGHNESS (silhouette / garis pantai)
+  // Distorsi hanya di pita dekat plateauThreshold, jadi bagian dalam tetap stabil.
+  // Reuse cliffMask + satu value-noise murah -> tidak nambah beban FBM berat.
+  static constexpr float continentEdgeRoughRange = 0.14f;
+  static constexpr float continentEdgeRoughAmp = 0.050f;
+  static constexpr float continentEdgeFineScale = 0.035f;
+  static constexpr float continentEdgeFineAmp = 0.025f;
+
+  // EDGE PERFORATION / THINNING
+  // Makin keluar (mendekati cutoff) rim makin tipis dan berlubang-lubang.
+  // Batas zona edge diperlebar supaya pinggir yang tipis/berlubang menutupi
+  // area yang lebih luas sebelum masuk ke dataran dalam.
+  static constexpr float continentEdgeZoneDepth = 0.50f;
+  static constexpr float islandEdgeHoleDepth = 0.50f;
+  static constexpr float islandEdgeHoleCut = 0.18f;
 
   // ISLAND RIM / SADDLE FILL
 
   // Tepi piringan mulai tipis dari pDepth ini ke bawah (power curve makin tajam)
-  static constexpr float rimThinPower = 3.2f;   // lebih besar = tepi makin tipis/lancip
+  static constexpr float rimThinPower = 4.2f;   // lebih besar = tepi makin tipis/lancip
   // Ramp dari flat ke bukit: smoothDepth di mana ramp mulai
   static constexpr float hillRampStart = 0.15f;
   // Smoothing amount (blok) dari flat ke bukit
@@ -299,6 +321,8 @@ public:
   static constexpr float rimVariationScale = 0.006f;
   // Amplitudo variasi dalam blok — di tepi bisa mencapai nilai ini, di tengah lebih kecil
   static constexpr int rimVariationAmp = 30;
+  // Bias negatif supaya rim cenderung menipis keluar, bukan menebal acak
+  static constexpr float rimThinBias = 0.32f;
 
   // 2-TIER VERTICAL REALM ( Normal / Hell)
 

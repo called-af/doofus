@@ -316,7 +316,8 @@ void ChunkWorker::run()
                 continue;
 
             std::vector<float> localVertices;
-            LODMesher::build(lodReq, localVertices);
+            std::vector<unsigned int> localIndices;
+            LODMesher::build(lodReq, localVertices, localIndices);
 
             if (lodReq.generation != lodGeneration.load())
                 continue;
@@ -327,6 +328,7 @@ void ChunkWorker::run()
             result.tileZ = lodReq.tileZ;
             result.level = lodReq.level;
             result.vertices = std::move(localVertices);
+            result.indices = std::move(localIndices);
             result.generation = lodReq.generation;
 
             std::lock_guard lock(mutex);
