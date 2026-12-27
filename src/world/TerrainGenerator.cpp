@@ -34,6 +34,10 @@ TerrainGenerator::buildColumnCache(const Chunk &chunk)
 
             c.canyonDepthRatio = HellTerrain::getCanyonDepthRatio(static_cast<float>(worldX), static_cast<float>(worldZ));
             c.crackIntensity = HellTerrain::getCrackIntensity(static_cast<float>(worldX), static_cast<float>(worldZ), c.canyonDepthRatio);
+            c.pillarMask = HellTerrain::getPillarBiomeMask(static_cast<float>(worldX), static_cast<float>(worldZ));
+            c.pillarExtraHeight = (c.pillarMask > 0.0f)
+                ? HellTerrain::getPillarExtraHeight(static_cast<float>(worldX), static_cast<float>(worldZ))
+                : 0;
 
             // Cache biome blend — dihitung sekali, dipakai ulang di generateSurface
             // ClimateSampler sudah include domain warp di dalamnya
@@ -93,7 +97,8 @@ int TerrainGenerator::sampleHeightAt(int worldX, int worldZ)
 
 BlockType TerrainGenerator::sampleBlockAt(int worldX, int worldZ, int surfaceHeight)
 {
-    if (surfaceHeight <= Setting::hellCanyonRimY)
+    if (HellTerrain::getPillarBiomeMask(static_cast<float>(worldX), static_cast<float>(worldZ)) > 0.0f ||
+        surfaceHeight <= Setting::hellCanyonRimY)
     {
         return HellTerrain::sampleBlock(worldX, worldZ, surfaceHeight);
     }
@@ -141,7 +146,9 @@ TerrainGenerator::sampleColumnAt(int worldX, int worldZ)
         return blend;
     };
 
-    col.hellSurface = (col.floorH <= Setting::hellCanyonRimY)
+    const bool pillarBiome =
+        HellTerrain::getPillarBiomeMask(static_cast<float>(worldX), static_cast<float>(worldZ)) > 0.0f;
+    col.hellSurface = (pillarBiome || col.floorH <= Setting::hellCanyonRimY)
                           ? HellTerrain::sampleBlock(worldX, worldZ, col.floorH)
                           : BiomeManager::blendedTopBlock(getBlend(), worldX, worldZ);
 
@@ -209,7 +216,12 @@ void TerrainGenerator::generateSurface(Chunk &chunk, const ColumnGrid &cache)
             const int worldZ = chunk.chunkZ * Chunk::SIZE + z;
 
             const ColumnCache &col = cache[x][z];
-            const TerrainSample &terrain = col.terrain;
+
+            // Only stone tower/outcrop columns are finalized by
+            // HellTerrain::generateColumnBase. Non-tower columns keep the
+            // dynamic underlying hell biome floor and normal surface pass.
+            if (col.pillarExtraHeight > 0)
+                continue;
 
             // Blend sudah di-cache di buildColumnCache — tidak perlu hitung ulang
             const BiomeBlend &blend = col.biomeBlend;
@@ -265,6 +277,9 @@ void TerrainGenerator::generateCaves(Chunk &chunk, const ColumnGrid &cache)
             const int worldZ = chunk.chunkZ * Chunk::SIZE + z;
 
             const ColumnCache &col = cache[x][z];
+            if (col.pillarExtraHeight > 0)
+                continue;
+
             const int surfaceH = chunk.heightMap[x][z];
 
             int caveMax = std::min(90, static_cast<int>(surfaceH * 0.70f));

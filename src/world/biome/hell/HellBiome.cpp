@@ -32,3 +32,14 @@ BlockType HellAshlandsBiome::getMiddleBlock() {
 BlockType HellAshlandsBiome::getBottomBlock() {
     return BlockType::Basalt;
 }
+
+// Hell Pillar Stone Biome
+BlockType HellPillarStoneBiome::getTopBlock() {
+    return BlockType::Stone;
+}
+BlockType HellPillarStoneBiome::getMiddleBlock() {
+    return BlockType::Stone;
+}
+BlockType HellPillarStoneBiome::getBottomBlock() {
+    return BlockType::Basalt;
+}

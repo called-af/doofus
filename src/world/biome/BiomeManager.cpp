@@ -42,6 +42,10 @@ Biome* BiomeManager::getBiome(const TerrainSample &terrain, const ClimateSample 
 Biome* BiomeManager::getBiome(const TerrainSample &terrain, const ClimateSample &climate,
                               int worldX, int worldZ, int y)
 {
+    if (HellTerrain::getPillarBiomeMask(
+            static_cast<float>(worldX), static_cast<float>(worldZ)) > 0.0f)
+        return HellTerrain::getBiome(worldX, worldZ);
+
     if (y <= Setting::hellCanyonRimY)
     {
         float canyonRatio = HellTerrain::getCanyonDepthRatio(
@@ -52,10 +56,8 @@ Biome* BiomeManager::getBiome(const TerrainSample &terrain, const ClimateSample 
     return getBiome(terrain, climate);
 }
 
-// ── Multi-biome blend weights ─────────────────────────────────────────────
 BiomeBlend BiomeManager::getBlend(const TerrainSample &terrain, const ClimateSample &climate, float pDepth)
 {
-    // 1. Hitung kontribusi Mountain berdasarkan peaks & mountainMassif
     float mountainScore = terrain.peaks;
     if (terrain.mountainMassif > Setting::massifThreshold)
     {
@@ -67,10 +69,8 @@ BiomeBlend BiomeManager::getBlend(const TerrainSample &terrain, const ClimateSam
     const float mMin = Setting::mountainThreshold - Setting::mountainBlendWidth;
     const float mMax = Setting::mountainThreshold + Setting::mountainBlendWidth;
     const float mNorm = std::clamp((mountainScore - mMin) / (mMax - mMin), 0.0f, 1.0f);
-    float wMountain = mNorm * mNorm * (3.0f - 2.0f * mNorm); // smoothstep
+    float wMountain = mNorm * mNorm * (3.0f - 2.0f * mNorm);
 
-    // 2. Hitung kontribusi Desert vs Plains dari suhu dan kelembaban
-    // Desert: temperatur tinggi dan kelembaban rendah
     const float dTemp = climate.temperature - Setting::desertTemperature;
     const float dHum  = Setting::desertHumidity - climate.humidity;
     const float desertMargin = std::min(dTemp, dHum);

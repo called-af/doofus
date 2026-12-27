@@ -14,6 +14,7 @@
 static HellLavaVeinBiome s_lavaVeinBiome;
 static HellBasaltCragsBiome s_basaltCragsBiome;
 static HellAshlandsBiome s_ashlandsBiome;
+static HellPillarStoneBiome s_pillarStoneBiome;
 
 namespace
 {
@@ -29,7 +30,69 @@ struct RiverSample
     float width;
     float pool;
     float hellMask;
+    float continent;
+    float plateau;
 };
+
+struct PillarColumnSample
+{
+    float mask = 0.0f;      // 0 = outside Pillar Stone biome, 0..1 = biome intensity
+    int extraHeight = 0;    // blocks added above the normal hell floor
+    bool crack = false;     // basalt crack column, recessed 1 block inward + lower
+    bool basalt = false;    // exposed pillar surface uses basalt
+};
+
+struct PillarDef
+{
+    float x = 0.0f;
+    float z = 0.0f;
+    float radius = 0.0f;
+};
+
+struct PillarLayout
+{
+    int cellX = 0;
+    int cellZ = 0;
+    uint32_t seed = 0;
+    bool spawned = false;
+    bool valid = false;
+    float centerX = 0.0f;
+    float centerZ = 0.0f;
+    float baseRadius = 0.0f;
+    int pillarCount = 0;
+    PillarDef pillars[16];
+};
+
+inline uint32_t hashHellCoords(int x, int z, uint32_t seed)
+{
+    uint32_t h = seed ^ (static_cast<uint32_t>(x) * 0x27d4eb2du) ^
+                 (static_cast<uint32_t>(z) * 0x165667b1u);
+    h = (h ^ (h >> 15)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13)) * 0xc2b2ae35u;
+    return h ^ (h >> 16);
+}
+
+inline float hashHellFloat(int x, int z, uint32_t seed)
+{
+    return static_cast<float>(hashHellCoords(x, z, seed) & 0x00FFFFFFu) /
+           static_cast<float>(0x01000000u);
+}
+
+inline uint32_t hashHellCoords3D(int x, int y, int z, uint32_t seed)
+{
+    uint32_t h = seed ^ (static_cast<uint32_t>(x) * 0x27d4eb2du) ^
+                 (static_cast<uint32_t>(y) * 0x9e3779b1u) ^
+                 (static_cast<uint32_t>(z) * 0x165667b1u);
+    h = (h ^ (h >> 15)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13)) * 0xc2b2ae35u;
+    return h ^ (h >> 16);
+}
+
+inline float hashHellFloat3D(int x, int y, int z, uint32_t seed)
+{
+    return static_cast<float>(hashHellCoords3D(x, y, z, seed) & 0x00FFFFFFu) /
+           static_cast<float>(0x01000000u);
+}
 
 inline float smooth01(float value)
 {
@@ -48,14 +111,42 @@ inline float hellProvinceMask(float worldX, float worldZ)
     return smooth01((field - 0.40f) / 0.22f);
 }
 
+inline float continentMaskFromTerrain(const TerrainSample &terrain)
+{
+    return smooth01(
+        (terrain.plateau - (Setting::plateauThreshold - kContinentMargin)) /
+        kContinentMargin);
+}
+
 inline float continentMask(float worldX, float worldZ)
 {
     const TerrainSample terrain = TerrainSampler::sample(
         static_cast<int>(std::lround(worldX)),
         static_cast<int>(std::lround(worldZ)));
-    return smooth01(
-        (terrain.plateau - (Setting::plateauThreshold - kContinentMargin)) /
-        kContinentMargin);
+    return continentMaskFromTerrain(terrain);
+}
+
+// Plateau value of the outer continent foot contour (where the continent
+// body first appears in ContinentTerrain::sampleHeightAt). Used to keep the
+// sparse hell grass confined to the continent-foot <-> hell transition.
+inline float continentFootPlateau()
+{
+    static const float footPlateau = []() {
+        float lo = 0.0f;
+        float hi = 1.0f;
+        for (int i = 0; i < 24; ++i)
+        {
+            const float mid = (lo + hi) * 0.5f;
+            const float smoothDepth = mid * mid * (3.0f - 2.0f * mid);
+            if (smoothDepth < Setting::islandEdgeCutoff)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        const float raw = (lo + hi) * 0.5f;
+        return Setting::plateauThreshold + raw * (1.0f - Setting::plateauThreshold);
+    }();
+    return footPlateau;
 }
 
 inline void warpRiverCoords(float worldX, float worldZ, float &outX, float &outZ)
@@ -90,7 +181,12 @@ RiverSample sampleRiverNetwork(float worldX, float worldZ)
 
     RiverSample sample{};
     sample.hellMask = hellProvinceMask(worldX, worldZ);
-    const float continent = continentMask(worldX, worldZ);
+    const TerrainSample terrain = TerrainSampler::sample(
+        static_cast<int>(std::lround(worldX)),
+        static_cast<int>(std::lround(worldZ)));
+    sample.plateau = terrain.plateau;
+    const float continent = continentMaskFromTerrain(terrain);
+    sample.continent = continent;
 
     float sampleX = worldX;
     float sampleZ = worldZ;
@@ -174,6 +270,500 @@ RiverSample sampleRiverNetwork(float worldX, float worldZ)
     cached = sample;
     return cached;
 }
+
+// ── Hell Pillar Stone biome ────────────────────────────────────────────────
+// A rare biome placed in coarse macro cells. Only broad/open hell provinces
+// with no continent above are eligible; each macro cell rolls a percentage
+// chance. Inside the region, one compact cluster of fat, tall stone pillars
+// rises above the dynamic hell floor; only the tower footprint belongs to the
+// biome (no circular halo/fringe mask).
+static float computePillarMask(float worldX, float worldZ,
+                               float centerX, float centerZ, float baseRadius)
+{
+    // Warped, lobed region shape so the biome edge is organic.
+    const float warpX = FBMNoise::generate(
+        worldX, worldZ, 2, 0.5f, 0.0075f, Setting::seed + 5120);
+    const float warpZ = FBMNoise::generate(
+        worldX + 1731.0f, worldZ - 947.0f, 2, 0.5f, 0.0075f, Setting::seed + 5121);
+    const float dx = (worldX - centerX) + warpX * Setting::hellPillarWarpStrength;
+    const float dz = (worldZ - centerZ) + warpZ * Setting::hellPillarWarpStrength;
+    const float dist = std::sqrt(dx * dx + dz * dz);
+
+    const float shapeNoise = FBMNoise::generate(
+        worldX - 311.0f, worldZ + 733.0f, 2, 0.5f, 0.009f, Setting::seed + 5130) * 0.5f + 0.5f;
+    const float effectiveRadius = baseRadius * (0.82f + 0.22f * shapeNoise);
+    if (dist >= effectiveRadius)
+        return 0.0f;
+
+    // Eligibility: broad hell province (wide underworld) and no continent
+    // overhead. Both fields come from the cached river sample.
+    const RiverSample river = sampleRiverNetwork(worldX, worldZ);
+    const float province = smooth01(
+        (river.hellMask - Setting::hellPillarMinProvince) /
+        Setting::hellPillarProvinceBlend);
+    if (province <= 0.001f)
+        return 0.0f;
+    // Reject only where the continent body can actually exist overhead.
+    const float footPlateau = continentFootPlateau();
+    const float continentMargin = Setting::hellPillarContinentMargin;
+    const float noContinent = 1.0f - smooth01(
+        (river.plateau - (footPlateau - continentMargin)) / continentMargin);
+    if (noContinent <= 0.001f)
+        return 0.0f;
+
+    const float edgeStart = effectiveRadius * 0.78f;
+    const float radial = 1.0f - smooth01(
+        (dist - edgeStart) / std::max(1.0f, effectiveRadius - edgeStart));
+    const float raw = radial * province * noContinent;
+    if (raw < 0.10f)
+        return 0.0f;
+    return (raw - 0.10f) / 0.90f;
+}
+
+// Builds the complete pillar cluster for one macro cell. Cached per cell so
+// pillar positions never drift with per-column shape noise (which used to
+// clip or pop pillars mid-footprint). Pillar footprints are verified to sit
+// fully inside the biome core by testing their outer ring against the mask.
+static PillarLayout buildPillarLayout(int cellX, int cellZ, uint32_t seedBase)
+{
+    PillarLayout layout{};
+    layout.cellX = cellX;
+    layout.cellZ = cellZ;
+    layout.seed = seedBase;
+
+    auto cellRand = [&](uint32_t salt)
+    {
+        return hashHellFloat(cellX, cellZ, seedBase + salt);
+    };
+
+    // 1. Percentage spawn roll for this broad-hell macro cell.
+    if (cellRand(5101) >= Setting::hellPillarSpawnChance)
+        return layout;
+
+    layout.spawned = true;
+    const float cellSize = Setting::hellPillarCellSize;
+    layout.centerX = (static_cast<float>(cellX) + 0.5f +
+                      (cellRand(5102) - 0.5f) * 2.0f * Setting::hellPillarCenterJitter) * cellSize;
+    layout.centerZ = (static_cast<float>(cellZ) + 0.5f +
+                      (cellRand(5103) - 0.5f) * 2.0f * Setting::hellPillarCenterJitter) * cellSize;
+    layout.baseRadius = Setting::hellPillarMinRadius +
+        (Setting::hellPillarMaxRadius - Setting::hellPillarMinRadius) * cellRand(5104);
+
+    // Macro cell must be spawned in broad/open hell with a real core.
+    if (computePillarMask(layout.centerX, layout.centerZ,
+                          layout.centerX, layout.centerZ, layout.baseRadius) <
+        Setting::hellPillarCenterMinMask)
+    {
+        layout.spawned = false;
+        return layout;
+    }
+
+    constexpr float kTwoPi = 6.28318530718f;
+    auto pillarRand = [&](uint32_t baseSalt, int j)
+    {
+        return hashHellFloat(cellX + j * 131, cellZ - j * 57, seedBase + baseSalt);
+    };
+    auto layoutRand = [&](int attempt, int slot, int choose, uint32_t salt)
+    {
+        return hashHellFloat(cellX + attempt * 911 + slot * 131 + choose * 17,
+                             cellZ - attempt * 577 - slot * 57 - choose * 29,
+                             seedBase + salt);
+    };
+
+    const int countRange =
+        Setting::hellPillarClusterMaxCount - Setting::hellPillarClusterMinCount + 1;
+    const int pillarCount = Setting::hellPillarClusterMinCount +
+        std::min(countRange - 1, static_cast<int>(cellRand(5301) * countRange));
+
+    const float minSpacing = Setting::hellPillarMinSpacing;
+    const float minSpacing2 = minSpacing * minSpacing;
+    const float coreMargin = Setting::hellPillarCoreMask;
+    const float cellMinX = static_cast<float>(cellX) * cellSize;
+    const float cellMaxX = static_cast<float>(cellX + 1) * cellSize;
+    const float cellMinZ = static_cast<float>(cellZ) * cellSize;
+    const float cellMaxZ = static_cast<float>(cellZ + 1) * cellSize;
+
+    auto footprintInsideCore = [&](float px, float pz, float radius)
+    {
+        const float testRadius = radius * 1.24f + 2.0f;
+        float minMask = computePillarMask(px, pz, layout.centerX, layout.centerZ,
+                                          layout.baseRadius);
+        for (int k = 0; k < 8 && minMask >= coreMargin; ++k)
+        {
+            const float a = static_cast<float>(k) * (kTwoPi / 8.0f);
+            minMask = std::min(minMask, computePillarMask(
+                px + std::cos(a) * testRadius,
+                pz + std::sin(a) * testRadius,
+                layout.centerX, layout.centerZ, layout.baseRadius));
+        }
+        return minMask >= coreMargin;
+    };
+
+    // Mixed close/far scatter: each new pillar either tucks near an existing
+    // one (100..140 blocks away) or is placed far from every existing pillar
+    // (>=145 blocks), so clusters have both tight pairs and wide gaps.
+    for (int attempt = 0; attempt < Setting::hellPillarPlacementAttempts; ++attempt)
+    {
+        PillarLayout candidate{};
+        candidate.cellX = cellX;
+        candidate.cellZ = cellZ;
+        candidate.seed = seedBase;
+        candidate.spawned = true;
+        candidate.centerX = layout.centerX;
+        candidate.centerZ = layout.centerZ;
+        candidate.baseRadius = layout.baseRadius;
+        candidate.pillarCount = pillarCount;
+
+        const float placementRadius = Setting::hellPillarPlacementRadius *
+            (0.97f + 0.03f * layoutRand(attempt, 0, 0, 5303));
+
+        bool allPlaced = true;
+        int placed = 0;
+        for (int j = 0; j < pillarCount; ++j)
+        {
+            const float radius = Setting::hellPillarTowerMinRadius +
+                (Setting::hellPillarTowerMaxRadius - Setting::hellPillarTowerMinRadius) *
+                    (0.30f + 0.70f * std::sqrt(layoutRand(attempt, j, 0, 5330)));
+            const float bounds = radius * 1.18f + 2.0f;
+            const float closeMax = std::max(minSpacing, Setting::hellPillarCloseMaxDistance);
+            const float farMin = std::max(minSpacing, Setting::hellPillarFarMinDistance);
+            bool found = false;
+
+            for (int t = 0; t < Setting::hellPillarPlacementTries; ++t)
+            {
+                float px = 0.0f;
+                float pz = 0.0f;
+                float requiredSpacing = minSpacing;
+                const bool closeCandidate = placed > 0 &&
+                    layoutRand(attempt, j, t, 5730) < Setting::hellPillarCloseChance;
+
+                if (closeCandidate)
+                {
+                    const int anchor = std::min(placed - 1,
+                        static_cast<int>(layoutRand(attempt, j, t, 5731) *
+                                         static_cast<float>(placed)));
+                    const float offsetAngle = layoutRand(attempt, j, t, 5732) * kTwoPi;
+                    const float offsetDist = minSpacing +
+                        layoutRand(attempt, j, t, 5733) * (closeMax - minSpacing);
+                    px = candidate.pillars[anchor].x + std::cos(offsetAngle) * offsetDist;
+                    pz = candidate.pillars[anchor].z + std::sin(offsetAngle) * offsetDist;
+                    requiredSpacing = minSpacing;
+
+                    const float cdx = px - layout.centerX;
+                    const float cdz = pz - layout.centerZ;
+                    if (cdx * cdx + cdz * cdz > placementRadius * placementRadius)
+                        continue;
+                }
+                else
+                {
+                    const float angle = layoutRand(attempt, j, t, 5710) * kTwoPi;
+                    const float dist = placementRadius *
+                        std::sqrt(layoutRand(attempt, j, t, 5720));
+                    px = layout.centerX + std::cos(angle) * dist;
+                    pz = layout.centerZ + std::sin(angle) * dist;
+                    requiredSpacing = farMin;
+                }
+
+                if (px - bounds < cellMinX || px + bounds > cellMaxX ||
+                    pz - bounds < cellMinZ || pz + bounds > cellMaxZ)
+                    continue;
+
+                bool spaced = true;
+                const float required2 = requiredSpacing * requiredSpacing;
+                for (int p = 0; p < placed; ++p)
+                {
+                    const float dx = px - candidate.pillars[p].x;
+                    const float dz = pz - candidate.pillars[p].z;
+                    if (dx * dx + dz * dz < required2)
+                    {
+                        spaced = false;
+                        break;
+                    }
+                }
+                if (!spaced)
+                    continue;
+
+                if (!footprintInsideCore(px, pz, radius))
+                    continue;
+
+                candidate.pillars[j] = {px, pz, radius};
+                placed = j + 1;
+                found = true;
+                break;
+            }
+
+            if (!found)
+            {
+                allPlaced = false;
+                break;
+            }
+        }
+
+        if (allPlaced)
+        {
+            candidate.valid = true;
+            return candidate;
+        }
+    }
+
+    // Could not fit a complete cluster; skip rather than spawn broken towers.
+    layout.spawned = false;
+    return layout;
+}
+
+// Lava-floor style crack field for a pillar column: domain-warped Voronoi
+// veins combined with stacked ridge branches and fine capillaries, exactly
+// the kind of irregular fracture network used on the hell lava floor.
+static float getPillarCrackIntensity(float worldX, float worldZ,
+                                     float px, float pz, int j,
+                                     uint32_t seedBase)
+{
+    const uint32_t base = seedBase + 5400u + static_cast<uint32_t>(j) * 197u;
+    const float warpStrength = Setting::hellPillarCrackWarpStrength;
+    const float warpX = FBMNoise::generate(
+        worldX + px * 0.71f, worldZ - pz * 0.63f,
+        3, 0.55f, 0.050f, static_cast<int>(base + 11u)) * warpStrength;
+    const float warpZ = FBMNoise::generate(
+        worldX - px * 0.57f + 197.0f, worldZ + pz * 0.69f - 113.0f,
+        3, 0.55f, 0.050f, static_cast<int>(base + 12u)) * warpStrength;
+    const float wx = worldX + warpX;
+    const float wz = worldZ + warpZ;
+
+    const CellularSample cell = CellularNoise::generate(
+        wx * Setting::hellPillarCrackScale,
+        wz * Setting::hellPillarCrackScale,
+        static_cast<int>(base + 21u));
+    const float edgeDist = cell.f2 - cell.f1;
+    float voronoiVein = 1.0f -
+        std::clamp(edgeDist / std::max(0.001f, Setting::hellPillarCrackWidth), 0.0f, 1.0f);
+    voronoiVein = voronoiVein * voronoiVein * (3.0f - 2.0f * voronoiVein);
+
+    const float laneA = RidgeNoise::generate(wx, wz, 3, 0.55f, 0.060f, static_cast<int>(base + 31u));
+    const float laneB = RidgeNoise::generate(wx + 180.0f, wz + 90.0f, 3, 0.55f, 0.085f, static_cast<int>(base + 32u));
+    const float laneC = RidgeNoise::generate(wx + 360.0f, wz + 180.0f, 2, 0.55f, 0.115f, static_cast<int>(base + 33u));
+    float branchLanes = std::max(0.0f,
+        laneA * 0.62f + laneB * 0.58f + laneC * 0.52f - 1.18f) * 2.5f;
+
+    const float ridge1 = RidgeNoise::generate(wx + 120.0f, wz + 120.0f, 3, 0.55f, 0.050f, static_cast<int>(base + 41u));
+    const float ridge2 = RidgeNoise::generate(wx + 340.0f, wz + 340.0f, 2, 0.50f, 0.090f, static_cast<int>(base + 42u));
+    float vascular = std::max(0.0f,
+        ridge1 * 0.78f + ridge2 * 0.68f - 1.10f) * 2.6f;
+
+    const float fine = RidgeNoise::generate(wx + 70.0f, wz + 70.0f, 2, 0.50f, 0.165f, static_cast<int>(base + 51u));
+    float capillaries = std::max(0.0f, fine - 0.82f) * 3.5f;
+
+    // Randomly fade parts of the network so veins fracture and disappear
+    // instead of tracing closed repeating cells.
+    const float gateNoise = FBMNoise::generate(
+        wx + 43.0f, wz - 29.0f, 3, 0.55f, 0.028f, static_cast<int>(base + 61u)) * 0.5f + 0.5f;
+    const float gate = 0.72f + 0.55f * smooth01(std::clamp(
+        (gateNoise - 0.22f) / 0.50f, 0.0f, 1.0f));
+
+    const float field = std::max(voronoiVein * 0.95f,
+        std::max(vascular * 0.95f,
+                 std::max(branchLanes, capillaries * 0.85f)));
+    return std::clamp(field * gate, 0.0f, 1.0f);
+}
+
+PillarColumnSample samplePillarColumn(float worldX, float worldZ)
+{
+    static thread_local float cachedX = std::numeric_limits<float>::quiet_NaN();
+    static thread_local float cachedZ = std::numeric_limits<float>::quiet_NaN();
+    static thread_local PillarColumnSample cached{};
+
+    if (worldX == cachedX && worldZ == cachedZ)
+        return cached;
+
+    cachedX = worldX;
+    cachedZ = worldZ;
+    PillarColumnSample out{};
+
+    const float cellSize = Setting::hellPillarCellSize;
+    const int cellX = static_cast<int>(std::floor(worldX / cellSize));
+    const int cellZ = static_cast<int>(std::floor(worldZ / cellSize));
+    const uint32_t seedBase = static_cast<uint32_t>(Setting::seed);
+
+    static thread_local PillarLayout cachedLayout{};
+    static thread_local bool hasCachedLayout = false;
+    if (!hasCachedLayout || cachedLayout.cellX != cellX ||
+        cachedLayout.cellZ != cellZ || cachedLayout.seed != seedBase)
+    {
+        cachedLayout = buildPillarLayout(cellX, cellZ, seedBase);
+        hasCachedLayout = true;
+    }
+    const PillarLayout &layout = cachedLayout;
+
+    if (!layout.spawned)
+    {
+        cached = out;
+        return cached;
+    }
+
+    auto pillarRand = [&](uint32_t baseSalt, int j)
+    {
+        return hashHellFloat(cellX + j * 131, cellZ - j * 57, seedBase + baseSalt);
+    };
+
+    const float clusterHeightBias =
+        0.95f + 0.10f * hashHellFloat(cellX, cellZ, seedBase + 5306);
+
+    float bestInside = 0.0f;
+    int bestExtra = 0;
+    bool bestCrack = false;
+    bool bestBasalt = false;
+
+    // Only actual pillar columns belong to the biome now. Non-tower columns
+    // return mask 0, so no circular biome halo / outcrop ring is left around
+    // the cluster.
+    for (int j = 0; j < layout.pillarCount; ++j)
+    {
+        const PillarDef &towerDef = layout.pillars[j];
+        const float px = towerDef.x;
+        const float pz = towerDef.z;
+        const float radius = towerDef.radius;
+
+        const float dx = worldX - px;
+        const float dz = worldZ - pz;
+        const float dist2 = dx * dx + dz * dz;
+        const float maxFootprint = radius * 1.30f;
+        if (dist2 > maxFootprint * maxFootprint)
+            continue;
+
+        const float dist = std::sqrt(dist2);
+
+        // Rough, lobed footprint: broad noise bulges + angular ridges.
+        const float roughNoise = FBMNoise::generate(
+            worldX + px * 0.71f + 70.0f,
+            worldZ - pz * 0.63f - 20.0f,
+            3, 0.55f, 0.060f, Setting::seed + 5340 + j * 41);
+        const float angleWorld = std::atan2(dz, dx);
+        const float lobes =
+            0.55f * std::sin(angleWorld * 3.0f + pillarRand(5345, j) * 6.2831853f) +
+            0.30f * std::sin(angleWorld * 5.0f + pillarRand(5346, j) * 6.2831853f);
+        const float radiusScale = std::clamp(1.0f +
+            Setting::hellPillarFootprintRoughness * roughNoise + 0.10f * lobes,
+            0.90f, 1.18f);
+        const float effectiveTowerRadius = radius * radiusScale;
+
+        // Lava-floor-style fracture network (warped Voronoi veins + ridge
+        // branches + capillaries). Per-pillar threshold jitter varies crack
+        // density so every pillar gets its own random crack layout.
+        const float pillarCrack = getPillarCrackIntensity(
+            worldX, worldZ, px, pz, j, seedBase);
+        const float crackThreshold = Setting::hellPillarCrackThreshold +
+            (pillarRand(5440, j) - 0.5f) * 0.10f;
+        const bool onCrack = pillarCrack > crackThreshold;
+
+        // Cut a real 1-block-deep horizontal groove into the pillar face:
+        // crack columns lose one block of footprint radius, so the outer
+        // shell vanishes and exposes the recessed basalt wall behind it.
+        const float groove = onCrack
+            ? std::max(0.0f, Setting::hellPillarCrackDepth)
+            : 0.0f;
+        const float inside = effectiveTowerRadius - groove - dist;
+        if (inside <= bestInside)
+            continue;
+
+        const float cliff = smooth01(std::clamp((inside - 0.5f) / 2.2f, 0.0f, 1.0f));
+        if (cliff <= 0.0f)
+            continue;
+
+        const float heightRank = std::pow(
+            std::clamp(pillarRand(5350, j), 0.0f, 1.0f), 1.15f);
+
+        // Irregular terraces/ledges on the pillar wall: 3-4 steps of 4-8
+        // blocks, with noise-warped band edges and angular variation so they
+        // read as broken natural benches instead of concentric rings.
+        const float ledgeLevels = Setting::hellPillarLedgeMinLevels +
+            (Setting::hellPillarLedgeMaxLevels - Setting::hellPillarLedgeMinLevels) *
+                pillarRand(5370, j);
+        const float ledgeStep = Setting::hellPillarLedgeMinStep +
+            (Setting::hellPillarLedgeMaxStep - Setting::hellPillarLedgeMinStep) *
+                pillarRand(5371, j);
+        const float maxLedgeDrop = ledgeLevels * ledgeStep;
+        const float towerFloor = static_cast<float>(Setting::hellPillarMinHeight) + maxLedgeDrop;
+        const float towerCeil = std::max(towerFloor, static_cast<float>(Setting::hellPillarMaxHeight));
+        const float towerHeight = towerFloor + (towerCeil - towerFloor) * heightRank;
+        const float scaledHeight = towerHeight * clusterHeightBias;
+
+        const float coreT = std::clamp(
+            inside / std::max(1.0f, effectiveTowerRadius * 0.55f), 0.0f, 1.0f);
+        const float topBroad = FBMNoise::generate(
+            worldX - 67.0f + px * 0.53f,
+            worldZ + 91.0f - pz * 0.47f,
+            2, 0.5f, 0.022f, Setting::seed + 5192 + j * 13) * 0.5f + 0.5f;
+        const float topNoise = FBMNoise::generate(
+            worldX + 13.0f, worldZ - 7.0f, 3, 0.55f, 0.065f,
+            Setting::seed + 5190 + j * 17);
+        const float topRidge = RidgeNoise::generate(
+            worldX - 9.0f, worldZ + 5.0f, 2, 0.5f, 0.04f,
+            Setting::seed + 5191 + j * 19);
+
+        const float ledgeWarp = FBMNoise::generate(
+            worldX + px * 0.73f + 61.0f,
+            worldZ - pz * 0.69f - 113.0f,
+            2, 0.55f, 0.042f, Setting::seed + 5374 + j * 53) * 0.95f +
+            0.24f * std::sin(angleWorld * 3.0f + pillarRand(5376, j) * 6.2831853f) +
+            0.16f * std::sin(angleWorld * 5.0f + pillarRand(5377, j) * 6.2831853f);
+        const float rNorm = std::clamp(
+            dist / std::max(1.0f, effectiveTowerRadius), 0.0f, 1.0f);
+        const float ledgeField = std::clamp(
+            (1.0f - rNorm) * ledgeLevels + ledgeWarp,
+            0.0f, ledgeLevels - 0.0001f);
+        const float ledgeTier = std::floor(ledgeField);
+        const float ledgeFrac = ledgeField - ledgeTier;
+        const float ledgeRamp = smooth01(std::clamp(
+            (ledgeFrac - 0.55f) / 0.45f, 0.0f, 1.0f));
+        const float ledgeDrop =
+            (ledgeLevels - (ledgeTier + ledgeRamp)) * ledgeStep;
+
+        const float dome = 0.93f + 0.07f * smooth01(coreT);
+        const float topDetail =
+            (topNoise * Setting::hellPillarTopRoughness +
+             (topRidge - 0.35f) * Setting::hellPillarTopRoughness) *
+            (0.45f + 0.55f * coreT);
+        const float broadMod = 0.88f + 0.22f * topBroad;
+
+        const float rawHeight =
+            (scaledHeight * dome * broadMod + topDetail) * cliff - ledgeDrop * cliff;
+
+        const float patchNoise = FBMNoise::generate(
+            worldX + px * 0.37f + 23.0f,
+            worldZ - pz * 0.29f - 51.0f,
+            3, 0.55f, 0.055f, Setting::seed + 5450 + j * 23);
+        const bool basaltSurface = onCrack ||
+            patchNoise > Setting::hellPillarBasaltPatchThreshold;
+
+        int pillarHeight = static_cast<int>(std::floor(rawHeight));
+        const int crackDepth = std::max(
+            1, static_cast<int>(std::round(Setting::hellPillarCrackDepth)));
+        if (cliff >= 0.999f)
+        {
+            const int minFull = Setting::hellPillarMinHeight;
+            pillarHeight = std::max(pillarHeight, minFull + 1);
+            if (onCrack)
+                pillarHeight = std::max(minFull, pillarHeight - crackDepth);
+        }
+        else
+        {
+            pillarHeight = std::max(pillarHeight, 1);
+            if (onCrack && pillarHeight > 1)
+                pillarHeight = std::max(1, pillarHeight - crackDepth);
+        }
+
+        bestInside = inside;
+        bestExtra = std::max(0, pillarHeight);
+        bestCrack = onCrack && bestExtra > 0;
+        bestBasalt = basaltSurface && bestExtra > 0;
+    }
+
+    out.mask = bestExtra > 0 ? 1.0f : 0.0f;
+    out.extraHeight = std::max(0, bestExtra);
+    out.crack = bestCrack;
+    out.basalt = bestBasalt;
+    cached = out;
+    return cached;
+}
 }
 
 static float getNearestBranchInfo(float worldX, float worldZ, float &outWidth)
@@ -239,6 +829,16 @@ float HellTerrain::getHellProvince(float worldX, float worldZ)
     return sampleRiverNetwork(worldX, worldZ).hellMask;
 }
 
+float HellTerrain::getPillarBiomeMask(float worldX, float worldZ)
+{
+    return samplePillarColumn(worldX, worldZ).mask;
+}
+
+int HellTerrain::getPillarExtraHeight(float worldX, float worldZ)
+{
+    return samplePillarColumn(worldX, worldZ).extraHeight;
+}
+
 float HellTerrain::getCrackIntensity(float worldX, float worldZ, float canyonRatio)
 {
     if (canyonRatio <= 0.12f)
@@ -278,9 +878,9 @@ float HellTerrain::getCrackIntensity(float worldX, float worldZ, float canyonRat
     return std::clamp(crackValue * canyonMod + centerRiver * 0.1f, 0.0f, 1.0f);
 }
 
-int HellTerrain::sampleFloorHeight(int worldX, int worldZ)
+static int sampleBaseHellFloorHeight(int worldX, int worldZ)
 {
-    float canyonRatio = getCanyonDepthRatio(static_cast<float>(worldX), static_cast<float>(worldZ));
+    float canyonRatio = HellTerrain::getCanyonDepthRatio(static_cast<float>(worldX), static_cast<float>(worldZ));
     const int floorY = Setting::hellCanyonFloorY;
     int baseFloorY = sampleHellBankHeight(worldX, worldZ);
 
@@ -300,7 +900,7 @@ int HellTerrain::sampleFloorHeight(int worldX, int worldZ)
 
     if (canyonRatio > 0.12f)
     {
-        const float crackIntensity = getCrackIntensity(static_cast<float>(worldX), static_cast<float>(worldZ), canyonRatio);
+        const float crackIntensity = HellTerrain::getCrackIntensity(static_cast<float>(worldX), static_cast<float>(worldZ), canyonRatio);
 
         float branchWidth = 30.0f;
         const float distToSpine = getNearestBranchInfo(
@@ -346,19 +946,24 @@ int HellTerrain::sampleFloorHeight(int worldX, int worldZ)
     return baseFloorY;
 }
 
-// ── Hash koordinat deterministik untuk per-block random dither di Hell ─────
-static inline uint32_t hashHellCoords(int x, int z, uint32_t seed)
+int HellTerrain::sampleFloorHeight(int worldX, int worldZ)
 {
-    uint32_t h = seed ^ (static_cast<uint32_t>(x) * 0x27d4eb2du) ^ (static_cast<uint32_t>(z) * 0x165667b1u);
-    h = (h ^ (h >> 15)) * 0x85ebca6bu;
-    h = (h ^ (h >> 13)) * 0xc2b2ae35u;
-    return h ^ (h >> 16);
+    // Floor height keeps following the underlying hell biome. Pillar Stone
+    // only adds its stone towers/outcrops above that dynamic floor.
+    int baseFloorY = sampleBaseHellFloorHeight(worldX, worldZ);
+    const PillarColumnSample pillar = samplePillarColumn(
+        static_cast<float>(worldX), static_cast<float>(worldZ));
+    if (pillar.mask > 0.0f && pillar.extraHeight > 0)
+    {
+        baseFloorY = std::min(Chunk::HEIGHT - 2, baseFloorY + pillar.extraHeight);
+    }
+    return baseFloorY;
 }
 
+// ── Hash koordinat deterministik untuk per-block random dither di Hell ─────
 static inline float hellBlockDither(int worldX, int worldZ, uint32_t seedOffset)
 {
-    uint32_t h = hashHellCoords(worldX, worldZ, static_cast<uint32_t>(Setting::seed) + seedOffset);
-    return static_cast<float>(h & 0x00FFFFFFu) / static_cast<float>(0x01000000u);
+    return hashHellFloat(worldX, worldZ, static_cast<uint32_t>(Setting::seed) + seedOffset);
 }
 
 static inline float getHellDitherHash(int worldX, int worldZ)
@@ -370,8 +975,54 @@ static inline float getHellDitherHash(int worldX, int worldZ)
     return std::clamp(white * 0.35f + noise * 0.65f, 0.0f, 0.9999f);
 }
 
+// Sparse grass only along the transition strip at the continent foot.
+// Inside that strip grass is capped at hellGrassMaxCoverage (3%), so the
+// remaining 97% stays basalt/obsidian/ash/cinder/lava. The early dither
+// reject keeps the terrain/plateau sample off most columns.
+static bool isHellGrassSpot(int worldX, int worldZ)
+{
+    const float dither = hellBlockDither(worldX, worldZ, 9192);
+    if (dither >= Setting::hellGrassMaxCoverage)
+        return false;
+
+    const RiverSample river = sampleRiverNetwork(
+        static_cast<float>(worldX), static_cast<float>(worldZ));
+    const float footDist = std::abs(river.plateau - continentFootPlateau());
+    if (footDist >= Setting::hellGrassTransitionHalfWidth)
+        return false;
+
+    const float bandT = 1.0f - footDist / Setting::hellGrassTransitionHalfWidth;
+    const float bandWeight = 0.55f + 0.45f * smooth01(bandT);
+
+    const float patch = FBMNoise::generate(
+        static_cast<float>(worldX) + 733.0f,
+        static_cast<float>(worldZ) - 419.0f,
+        2, 0.55f, Setting::hellGrassPatchScale, Setting::seed + 9101) * 0.5f + 0.5f;
+    const float clump = 0.55f + 0.45f * smooth01(
+        (patch - Setting::hellGrassPatchThreshold) /
+        (1.0f - Setting::hellGrassPatchThreshold));
+
+    return dither < Setting::hellGrassMaxCoverage * bandWeight * clump;
+}
+
 BlockType HellTerrain::sampleSurfaceBlock(int worldX, int worldZ, float canyonRatio, float crackIntensity)
 {
+    // Pillar Stone towers/outcrops: Stone with Basalt patches/cracks.
+    // Non-tower columns fall through to the dynamic underlying hell biome.
+    const PillarColumnSample pillar = samplePillarColumn(
+        static_cast<float>(worldX), static_cast<float>(worldZ));
+    if (pillar.extraHeight > 0)
+        return pillar.basalt ? BlockType::Basalt : BlockType::Stone;
+
+    // Grass is allowed sparingly on solid hell floor surfaces, never on lava
+    // or cinder.
+    auto finish = [&](BlockType material) -> BlockType
+    {
+        if (material == BlockType::Lava || material == BlockType::Cinder)
+            return material;
+        return isHellGrassSpot(worldX, worldZ) ? BlockType::Grass : material;
+    };
+
     const float materialRatio = getMaterialTransitionRatio(
         static_cast<float>(worldX), static_cast<float>(worldZ), canyonRatio);
     const float hash = getHellDitherHash(worldX, worldZ);
@@ -451,7 +1102,7 @@ BlockType HellTerrain::sampleSurfaceBlock(int worldX, int worldZ, float canyonRa
     if (canyonRatio > 0.35f && volcanicRockCrack > 0.76f &&
         blendedCrack < Setting::hellLavaCrackThreshold - blendDelta)
     {
-        return (hash < 0.72f) ? BlockType::Obsidian : BlockType::Ash;
+        return finish((hash < 0.72f) ? BlockType::Obsidian : BlockType::Ash);
     }
 
     // 1. Transisi Cinder <-> Lava di pusat rekahan magma
@@ -473,33 +1124,33 @@ BlockType HellTerrain::sampleSurfaceBlock(int worldX, int worldZ, float canyonRa
     {
         float t = (blendedCrack - (tCinder - blendDelta)) / (2.0f * blendDelta);
         float p = t * t * (3.0f - 2.0f * t);
-        return (hash < p) ? BlockType::Cinder : BlockType::Obsidian;
+        return finish((hash < p) ? BlockType::Cinder : BlockType::Obsidian);
     }
 
     // 3. Transisi Ash <-> Obsidian di area kerak lava yang mendingin
     const float tObsidian = Setting::hellObsidianThreshold;
     if (blendedCrack >= tObsidian + blendDelta)
-        return BlockType::Obsidian;
+        return finish(BlockType::Obsidian);
     if (blendedCrack >= tObsidian - blendDelta)
     {
         float t = (blendedCrack - (tObsidian - blendDelta)) / (2.0f * blendDelta);
         float p = t * t * (3.0f - 2.0f * t);
-        return (hash < p) ? BlockType::Obsidian : BlockType::Ash;
+        return finish((hash < p) ? BlockType::Obsidian : BlockType::Ash);
     }
 
     // 4. Transisi Basalt <-> Ash di batas dataran abu vulkanik
     const float tAsh = Setting::hellAshThreshold;
     if (blendedCrack >= tAsh + blendDelta)
-        return BlockType::Ash;
+        return finish(BlockType::Ash);
     if (blendedCrack >= tAsh - blendDelta)
     {
         float t = (blendedCrack - (tAsh - blendDelta)) / (2.0f * blendDelta);
         float p = t * t * (3.0f - 2.0f * t);
-        return (hash < p) ? BlockType::Ash : BlockType::Basalt;
+        return finish((hash < p) ? BlockType::Ash : BlockType::Basalt);
     }
 
     // 5. Kerak luar basalt
-    return BlockType::Basalt;
+    return finish(BlockType::Basalt);
 }
 
 BlockType HellTerrain::sampleBlock(int worldX, int worldZ, int surfaceHeight)
@@ -511,6 +1162,9 @@ BlockType HellTerrain::sampleBlock(int worldX, int worldZ, int surfaceHeight)
 
 Biome* HellTerrain::getBiome(int worldX, int worldZ)
 {
+    if (getPillarBiomeMask(static_cast<float>(worldX), static_cast<float>(worldZ)) > 0.0f)
+        return &s_pillarStoneBiome;
+
     float canyonRatio = getCanyonDepthRatio(static_cast<float>(worldX), static_cast<float>(worldZ));
     float crackIntensity = getCrackIntensity(static_cast<float>(worldX), static_cast<float>(worldZ), canyonRatio);
     if (crackIntensity >= Setting::hellCinderThreshold)
@@ -525,51 +1179,45 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
                                      int &outBaseFloorY)
 {
     (void)floorH;
-    int baseFloorY = sampleFloorHeight(worldX, worldZ);
-    const float materialRatio = getMaterialTransitionRatio(
-        static_cast<float>(worldX), static_cast<float>(worldZ), canyonRatio);
-    const float province = getHellProvince(
+    const PillarColumnSample pillar = samplePillarColumn(
         static_cast<float>(worldX), static_cast<float>(worldZ));
 
-    // Transisi dither acak Stone <-> Basalt di perbatasan canyon brim
-    const float cNorm = std::clamp(materialRatio / 0.28f, 0.0f, 1.0f);
-    const float cProb = cNorm * cNorm * (3.0f - 2.0f * cNorm) * province;
-    const float baseHash = hellBlockDither(worldX, worldZ, 8888);
-    const bool isHellBasalt = (baseHash < cProb);
+    // Always build the underlying dynamic hell floor first. Pillars only add
+    // stone on top, so the biome floor follows the hell biome beneath it.
+    int baseFloorY = sampleBaseHellFloorHeight(worldX, worldZ);
 
-    const bool inHellCanyon = canyonRatio > 0.12f;
+    const float materialRatio = getMaterialTransitionRatio(
+        static_cast<float>(worldX), static_cast<float>(worldZ), canyonRatio);
+
+    // The whole hell floor uses dynamic volcanic materials. Previously
+    // non-canyon/non-basalt columns fell back to Stone, which generateSurface
+    // then replaced with the normal biome top block (grass everywhere).
+    const BlockType surfaceMaterial = sampleSurfaceBlock(
+        worldX, worldZ, materialRatio, crackIntensity);
     for (int y = 0; y <= baseFloorY; ++y)
     {
-        if (isHellBasalt || inHellCanyon)
-        {
-            const int depthFromSurface = baseFloorY - y;
-            const BlockType surfaceMaterial = sampleSurfaceBlock(
-                worldX, worldZ, materialRatio, crackIntensity);
+        const int depthFromSurface = baseFloorY - y;
 
-            // Always keep a basalt -> ash/obsidian -> lava stack under a
-            // fissure, so normal stone never borders exposed lava directly.
-            if (depthFromSurface >= 3)
-                chunk.blocks[x][y][z] = BlockType::Basalt;
-            else if (surfaceMaterial == BlockType::Lava)
-                chunk.blocks[x][y][z] = (depthFromSurface == 0)
-                    ? BlockType::Lava
-                    : (depthFromSurface == 1 ? BlockType::Obsidian : BlockType::Ash);
-            else if (depthFromSurface == 0)
-                chunk.blocks[x][y][z] = surfaceMaterial;
-            else if (depthFromSurface == 1 &&
-                     (surfaceMaterial == BlockType::Obsidian || surfaceMaterial == BlockType::Cinder))
-                chunk.blocks[x][y][z] = BlockType::Obsidian;
-            else
-                chunk.blocks[x][y][z] = BlockType::Basalt;
-        }
+        // Always keep a basalt -> ash/obsidian -> lava stack under a
+        // fissure, so normal stone never borders exposed lava directly.
+        if (depthFromSurface >= 3)
+            chunk.blocks[x][y][z] = BlockType::Basalt;
+        else if (surfaceMaterial == BlockType::Lava)
+            chunk.blocks[x][y][z] = (depthFromSurface == 0)
+                ? BlockType::Lava
+                : (depthFromSurface == 1 ? BlockType::Obsidian : BlockType::Ash);
+        else if (depthFromSurface == 0)
+            chunk.blocks[x][y][z] = surfaceMaterial;
+        else if (depthFromSurface == 1 &&
+                 (surfaceMaterial == BlockType::Obsidian || surfaceMaterial == BlockType::Cinder))
+            chunk.blocks[x][y][z] = BlockType::Obsidian;
         else
-        {
-            chunk.blocks[x][y][z] = BlockType::Stone;
-        }
+            chunk.blocks[x][y][z] = BlockType::Basalt;
     }
 
-    // Spires and Jagged Crags on solid crust plates
-    if (canyonRatio > 0.35f && crackIntensity < 0.25f)
+    // Spires and Jagged Crags on solid crust plates. For pillar-biome columns
+    // sampleBaseHellFloorHeight already accounts for the spire height.
+    if (pillar.mask <= 0.0f && canyonRatio > 0.35f && crackIntensity < 0.25f)
     {
         const float spikeNoise = RidgeNoise::generate(
             worldX * Setting::hellSpikeNoiseScale, worldZ * Setting::hellSpikeNoiseScale, 2, 0.5f, 0.05f, Setting::seed + 666);
@@ -584,6 +1232,67 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
             if (spikeHeight > baseFloorY)
                 baseFloorY = spikeHeight;
         }
+    }
+
+    // Hell Pillar Stone towers: solid stone/basalt from the underlying
+    // dynamic floor upward. Crack columns are basalt streaks recessed by one
+    // block; the lower section of every tower has a random stone <-> hell
+    // block transition before becoming the main stone body.
+    if (pillar.mask > 0.0f && pillar.extraHeight > 0)
+    {
+        const int topY = std::min(Chunk::HEIGHT - 2, baseFloorY + pillar.extraHeight);
+        const float bandPhase = FBMNoise::generate(
+            worldX + 17.0f, worldZ - 29.0f, 2, 0.5f, 0.060f,
+            Setting::seed + 5460) * 7.0f;
+        const float baseTransitionHeight = Setting::hellPillarBaseTransitionHeight *
+            (0.75f + 0.50f * hashHellFloat(worldX, worldZ,
+                                           static_cast<uint32_t>(Setting::seed) + 5483));
+        for (int y = baseFloorY; y <= topY; ++y)
+        {
+            BlockType body = BlockType::Stone;
+            if (pillar.crack)
+            {
+                body = BlockType::Basalt;
+            }
+            else
+            {
+                const float fromBase = static_cast<float>(y - baseFloorY);
+                if (fromBase < baseTransitionHeight)
+                {
+                    const float t = std::clamp(
+                        fromBase / std::max(1.0f, baseTransitionHeight), 0.0f, 1.0f);
+                    const float hellChance = (1.0f - smooth01(t)) * 0.90f;
+                    const float roll = hashHellFloat3D(
+                        worldX, y, worldZ,
+                        static_cast<uint32_t>(Setting::seed) + 5480);
+                    if (roll < hellChance)
+                    {
+                        const float pick = hashHellFloat3D(
+                            worldX, y, worldZ,
+                            static_cast<uint32_t>(Setting::seed) + 5481);
+                        if (pick < 0.42f)
+                            body = BlockType::Basalt;
+                        else if (pick < 0.64f)
+                            body = BlockType::Obsidian;
+                        else if (pick < 0.86f)
+                            body = BlockType::Ash;
+                        else
+                            body = BlockType::Cinder;
+                    }
+                }
+                else if (std::sin(static_cast<float>(y) * 0.20f + bandPhase) > 0.55f)
+                {
+                    body = BlockType::Basalt;
+                }
+            }
+            chunk.blocks[x][y][z] = body;
+        }
+        if (topY >= baseFloorY)
+        {
+            chunk.blocks[x][topY][z] =
+                (pillar.crack || pillar.basalt) ? BlockType::Basalt : BlockType::Stone;
+        }
+        baseFloorY = topY;
     }
 
     outBaseFloorY = baseFloorY;

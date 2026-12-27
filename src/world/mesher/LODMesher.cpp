@@ -68,6 +68,15 @@ namespace
         return 0;
     }
 
+    inline BlockType lodSideBlockType(int topY, BlockType surfaceType)
+    {
+        if (topY >= 270)
+            return BlockType::Stone;
+        if (topY <= Setting::hellCanyonRimY)
+            return (surfaceType == BlockType::Stone) ? BlockType::Stone : BlockType::Basalt;
+        return BlockType::Stone;
+    }
+
     // Emit horizontal top quad facing +Y
     void emitTopQuad(std::vector<float> &vertexBuffer, std::vector<unsigned int> &indexBuffer,
                      float minX, float maxX, float minZ, float maxZ, float y,
@@ -357,12 +366,7 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                     if (botY >= topY)
                         return;
 
-                    BlockType sideType =
-                        (span.topY >= 270)
-                            ? BlockType::Stone
-                            : ((span.topY <= Setting::hellCanyonRimY)
-                                   ? BlockType::Basalt
-                                   : BlockType::Stone);
+                    BlockType sideType = lodSideBlockType(span.topY, span.surfaceType);
 
                     if (isXAxis)
                     {
@@ -414,7 +418,7 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                             return;
                         float y0 = static_cast<float>(eBot);
                         float y1 = static_cast<float>(eTop + stride);
-                        BlockType sideType = (eTop >= 270) ? BlockType::Stone : ((eTop <= Setting::hellCanyonRimY) ? BlockType::Basalt : BlockType::Stone);
+                        BlockType sideType = lodSideBlockType(eTop, span.surfaceType);
                         if (isXAxis)
                             emitSideQuadX(outVertices, outIndices, borderCoord, y0, y1, minZ, maxZ, isBackFace, sideType);
                         else
@@ -586,12 +590,7 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                     if (botY >= topY)
                         return;
 
-                    BlockType sideType =
-                        (span.topY >= 270)
-                            ? BlockType::Stone
-                            : ((span.topY <= Setting::hellCanyonRimY)
-                                   ? BlockType::Basalt
-                                   : BlockType::Stone);
+                    BlockType sideType = lodSideBlockType(span.topY, span.surfaceType);
 
                     if (isXAxis)
                     {
@@ -656,7 +655,7 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                         if (span.topY > matchingSpan->topY)
                         {
                             const int dropY = std::max(matchingSpan->topY, span.topY - kMaxWallDrop);
-                            BlockType sideType = (span.topY >= 270) ? BlockType::Stone : ((span.topY <= Setting::hellCanyonRimY) ? BlockType::Basalt : BlockType::Stone);
+                            BlockType sideType = lodSideBlockType(span.topY, span.surfaceType);
                             if (isXAxis)
                                 emitSideQuadX(outVertices, outIndices, borderCoord, static_cast<float>(dropY), topY, minZ, maxZ, isBackFace, sideType);
                             else

@@ -33,6 +33,8 @@ struct ColumnCache
     // Tier 1 Hell Canyon data
     float canyonDepthRatio; // 1.0 at spine center, 0.0 outside canyon
     float crackIntensity;   // 0.0 = solid basalt bedrock, 1.0 = deep molten lava crack/river
+    float pillarMask;       // 0 = not Pillar Stone biome, >0..1 = pillar biome intensity
+    int pillarExtraHeight;  // >0 = stone tower/outcrop column, 0 = dynamic biome floor
 
     // Biome blend — cached per kolom, tidak perlu hitung ulang per Y layer
     BiomeBlend biomeBlend;

@@ -122,7 +122,7 @@ public:
 
   // SEED
 
-  static inline int seed = 1233;
+  static inline int seed = 1234;
 
   static inline float daySpeed = 4.0f;
 
@@ -377,6 +377,60 @@ public:
   static constexpr float hellRavineWarpScale  = 0.018f;
   static constexpr float hellRavineWarpStr    = 12.0f;   // warp strength → jagged non-straight walls
   static constexpr float hellRavineDensity    = 0.28f;   // fraction of floor that has ravines (lower = rarer)
+
+  // Sparse grass only along the continent-foot <-> hell transition zone.
+  // At most 3% grass inside the transition (97% basalt/obsidian/etc).
+  static constexpr float hellGrassTransitionHalfWidth = 0.012f; // plateau band around foot
+  static constexpr float hellGrassPatchScale     = 0.018f;
+  static constexpr float hellGrassPatchThreshold = 0.55f;
+  static constexpr float hellGrassMaxCoverage    = 0.03f; // cap 3% grass inside transition
+
+  // Hell Pillar Stone Biome (Zhangjiajie-style tall stone pillars)
+  // A coarse cell rolls the spawn chance only where hell is wide/open and
+  // no continent covers it. Each spawned cell contains one pillar field.
+  static constexpr float hellPillarSpawnChance     = 0.80f;  // 80% of eligible broad-hell cells
+  static constexpr float hellPillarCellSize        = 800.0f; // macro cell size in blocks
+  static constexpr float hellPillarCenterJitter    = 0.04f;  // fraction of cell size
+  static constexpr float hellPillarMinRadius       = 470.0f;
+  static constexpr float hellPillarMaxRadius       = 540.0f;
+  static constexpr float hellPillarWarpStrength    = 16.0f;
+  static constexpr float hellPillarMinProvince     = 0.50f;  // minimum hell province mask
+  static constexpr float hellPillarProvinceBlend   = 0.30f;
+  static constexpr float hellPillarContinentMargin = 0.025f; // keep cluster clear of continent foot
+  static constexpr float hellPillarCenterMinMask   = 0.72f;  // spawned cells need a real core
+  static constexpr float hellPillarCoreMask        = 0.03f;  // footprint must stay inside region
+
+  // Pillar layout: one random scatter of at least 10 fat, very tall pillars
+  // inside the biome core, with a minimum ~100-block spacing between centers.
+  static constexpr int   hellPillarClusterMinCount     = 10;
+  static constexpr int   hellPillarClusterMaxCount     = 11;
+  static constexpr float hellPillarMinSpacing          = 100.0f; // min center distance in blocks
+  static constexpr float hellPillarPlacementRadius     = 300.0f; // random scatter disk radius (blocks)
+  static constexpr int   hellPillarPlacementAttempts   = 24;      // whole-layout retries
+  static constexpr int   hellPillarPlacementTries      = 900;     // per-pillar candidate tries
+  static constexpr float hellPillarCloseChance         = 0.30f;   // chance a new pillar tucks near an existing one
+  static constexpr float hellPillarCloseMaxDistance    = 140.0f;  // close-pair distance upper bound (blocks)
+  static constexpr float hellPillarFarMinDistance      = 170.0f;  // far pillars stay at least this far from others
+  static constexpr float hellPillarTowerMinRadius      = 28.0f; // guaranteed diameter >= 50 blocks
+  static constexpr float hellPillarTowerMaxRadius      = 34.0f; // diameter up to ~80 blocks with rough lobes
+  static constexpr float hellPillarFootprintRoughness  = 0.22f;
+  static constexpr int   hellPillarMinHeight           = 150;
+  static constexpr int   hellPillarMaxHeight           = 360;
+  static constexpr float hellPillarTopRoughness        = 9.0f;
+  // Wall ledges/terraces: each pillar gets 3-4 irregular steps of 4-8 blocks.
+  static constexpr float hellPillarLedgeMinLevels      = 3.0f;
+  static constexpr float hellPillarLedgeMaxLevels      = 4.0f;
+  static constexpr float hellPillarLedgeMinStep        = 4.0f;
+  static constexpr float hellPillarLedgeMaxStep        = 8.0f;
+  // Lava-floor-style pillar cracks: warped Voronoi veins + stacked ridge
+  // branches + fine capillaries, thresholded into recessed basalt grooves.
+  static constexpr float hellPillarCrackScale          = 0.090f; // Voronoi vein cell frequency
+  static constexpr float hellPillarCrackWidth          = 0.060f; // Voronoi vein width (edge distance)
+  static constexpr float hellPillarCrackWarpStrength   = 6.0f;   // organic meander of crack network
+  static constexpr float hellPillarCrackThreshold      = 0.82f;  // vein intensity cutoff
+  static constexpr float hellPillarCrackDepth          = 1.0f;   // blocks recessed into the rock
+  static constexpr float hellPillarBasaltPatchThreshold = 0.12f; // FBM contour for basalt patches
+  static constexpr float hellPillarBaseTransitionHeight = 32.0f; // random stone/hell mix at base
 
 
   // FOG

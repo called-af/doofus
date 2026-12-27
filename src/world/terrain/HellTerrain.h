@@ -11,6 +11,8 @@ public:
     static float getCanyonDepthRatio(float worldX, float worldZ);
     static float getHellProvince(float worldX, float worldZ);
     static float getCrackIntensity(float worldX, float worldZ, float canyonRatio);
+    static float getPillarBiomeMask(float worldX, float worldZ);
+    static int getPillarExtraHeight(float worldX, float worldZ);
     
     static int sampleFloorHeight(int worldX, int worldZ);
     static BlockType sampleBlock(int worldX, int worldZ, int surfaceHeight);

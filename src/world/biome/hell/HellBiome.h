@@ -37,3 +37,15 @@ public:
     float idealHumidity() const override { return 0.0f; }
     float idealPeaks()    const override { return 0.0f; }
 };
+
+class HellPillarStoneBiome : public Biome
+{
+public:
+    const char* getName() override { return "Hell Pillar Stone"; }
+    BlockType getTopBlock() override;
+    BlockType getMiddleBlock() override;
+    BlockType getBottomBlock() override;
+    float idealTemp()     const override { return 1.0f; }
+    float idealHumidity() const override { return 0.0f; }
+    float idealPeaks()    const override { return 0.0f; }
+};
