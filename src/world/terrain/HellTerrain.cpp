@@ -122,6 +122,40 @@ inline float hashHellFloat3D(int x, int y, int z, uint32_t seed)
            static_cast<float>(0x01000000u);
 }
 
+inline float hellPillar3DNoise(float x, float y, float z, uint32_t seed)
+{
+    const int ix = static_cast<int>(std::floor(x));
+    const int iy = static_cast<int>(std::floor(y));
+    const int iz = static_cast<int>(std::floor(z));
+    const float fx = x - static_cast<float>(ix);
+    const float fy = y - static_cast<float>(iy);
+    const float fz = z - static_cast<float>(iz);
+    auto fade = [](float t)
+    {
+        return t * t * (3.0f - 2.0f * t);
+    };
+    const float ux = fade(fx);
+    const float uy = fade(fy);
+    const float uz = fade(fz);
+
+    auto sample = [&](int dx, int dy, int dz)
+    {
+        return hashHellFloat3D(ix + dx, iy + dy, iz + dz, seed);
+    };
+    auto mix = [](float a, float b, float t)
+    {
+        return a + (b - a) * t;
+    };
+
+    const float x00 = mix(sample(0, 0, 0), sample(1, 0, 0), ux);
+    const float x10 = mix(sample(0, 1, 0), sample(1, 1, 0), ux);
+    const float x01 = mix(sample(0, 0, 1), sample(1, 0, 1), ux);
+    const float x11 = mix(sample(0, 1, 1), sample(1, 1, 1), ux);
+    const float y0 = mix(x00, x10, uy);
+    const float y1 = mix(x01, x11, uy);
+    return mix(y0, y1, uz);
+}
+
 inline float smooth01(float value)
 {
     const float t = std::clamp(value, 0.0f, 1.0f);
@@ -1603,9 +1637,6 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
     if (pillar.mask > 0.0f && pillar.extraHeight > 0)
     {
         const int topY = std::min(Chunk::HEIGHT - 2, baseFloorY + pillar.extraHeight);
-        const float bandPhase = FBMNoise::generate(
-            worldX + 17.0f, worldZ - 29.0f, 2, 0.5f, 0.060f,
-            Setting::seed + 5460) * 7.0f;
         const float baseTransitionHeight = Setting::hellPillarBaseTransitionHeight *
             (0.75f + 0.50f * hashHellFloat(worldX, worldZ,
                                            static_cast<uint32_t>(Setting::seed) + 5483));
@@ -1642,9 +1673,25 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
                             body = BlockType::Cinder;
                     }
                 }
-                else if (std::sin(static_cast<float>(y) * 0.20f + bandPhase) > 0.55f)
+                else
                 {
-                    body = BlockType::Basalt;
+                    // Random 3D rock inclusions instead of horizontal sine
+                    // bands (which looked like wavy stripes on pillar sides).
+                    const float inclusion = hellPillar3DNoise(
+                        static_cast<float>(worldX) * 0.085f,
+                        static_cast<float>(y) * 0.095f,
+                        static_cast<float>(worldZ) * 0.085f,
+                        static_cast<uint32_t>(Setting::seed) + 5460);
+                    if (inclusion > 0.76f)
+                    {
+                        body = inclusion > 0.86f
+                            ? BlockType::Obsidian
+                            : BlockType::Basalt;
+                    }
+                    else if (inclusion < 0.10f)
+                    {
+                        body = BlockType::Ash;
+                    }
                 }
             }
             chunk.blocks[x][y][z] = body;
