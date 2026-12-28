@@ -9,7 +9,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 static HellLavaVeinBiome s_lavaVeinBiome;
 static HellBasaltCragsBiome s_basaltCragsBiome;
@@ -61,6 +65,30 @@ struct PillarLayout
     float baseRadius = 0.0f;
     int pillarCount = 0;
     PillarDef pillars[16];
+};
+
+struct CrackPoint
+{
+    float x = 0.0f;
+    float z = 0.0f;
+};
+
+using CrackPolygon = std::vector<CrackPoint>;
+
+struct CrackSegment
+{
+    float ax = 0.0f;
+    float az = 0.0f;
+    float bx = 0.0f;
+    float bz = 0.0f;
+    float halfWidth = 0.0f;
+    int order = 1;
+};
+
+struct PillarCrackNetwork
+{
+    bool built = false;
+    std::vector<CrackSegment> segments;
 };
 
 inline uint32_t hashHellCoords(int x, int z, uint32_t seed)
@@ -511,58 +539,384 @@ static PillarLayout buildPillarLayout(int cellX, int cellZ, uint32_t seedBase)
     return layout;
 }
 
-// Lava-floor style crack field for a pillar column: domain-warped Voronoi
-// veins combined with stacked ridge branches and fine capillaries, exactly
-// the kind of irregular fracture network used on the hell lava floor.
-static float getPillarCrackIntensity(float worldX, float worldZ,
-                                     float px, float pz, int j,
-                                     uint32_t seedBase)
+static float crackPolygonSignedArea(const CrackPolygon &poly)
 {
-    const uint32_t base = seedBase + 5400u + static_cast<uint32_t>(j) * 197u;
-    const float warpStrength = Setting::hellPillarCrackWarpStrength;
-    const float warpX = FBMNoise::generate(
-        worldX + px * 0.71f, worldZ - pz * 0.63f,
-        3, 0.55f, 0.050f, static_cast<int>(base + 11u)) * warpStrength;
-    const float warpZ = FBMNoise::generate(
-        worldX - px * 0.57f + 197.0f, worldZ + pz * 0.69f - 113.0f,
-        3, 0.55f, 0.050f, static_cast<int>(base + 12u)) * warpStrength;
-    const float wx = worldX + warpX;
-    const float wz = worldZ + warpZ;
+    if (poly.size() < 3)
+        return 0.0f;
+    float area = 0.0f;
+    for (size_t i = 0; i < poly.size(); ++i)
+    {
+        const CrackPoint &a = poly[i];
+        const CrackPoint &b = poly[(i + 1) % poly.size()];
+        area += a.x * b.z - b.x * a.z;
+    }
+    return area * 0.5f;
+}
 
-    const CellularSample cell = CellularNoise::generate(
-        wx * Setting::hellPillarCrackScale,
-        wz * Setting::hellPillarCrackScale,
-        static_cast<int>(base + 21u));
-    const float edgeDist = cell.f2 - cell.f1;
-    float voronoiVein = 1.0f -
-        std::clamp(edgeDist / std::max(0.001f, Setting::hellPillarCrackWidth), 0.0f, 1.0f);
-    voronoiVein = voronoiVein * voronoiVein * (3.0f - 2.0f * voronoiVein);
+static bool crackPointInsidePolygon(const CrackPolygon &poly, float x, float z)
+{
+    if (poly.size() < 3)
+        return false;
+    const float area = crackPolygonSignedArea(poly);
+    const float sign = area >= 0.0f ? 1.0f : -1.0f;
+    for (size_t i = 0; i < poly.size(); ++i)
+    {
+        const CrackPoint &a = poly[i];
+        const CrackPoint &b = poly[(i + 1) % poly.size()];
+        const float cross =
+            (b.x - a.x) * (z - a.z) - (b.z - a.z) * (x - a.x);
+        if (cross * sign < -1.0e-4f)
+            return false;
+    }
+    return true;
+}
 
-    const float laneA = RidgeNoise::generate(wx, wz, 3, 0.55f, 0.060f, static_cast<int>(base + 31u));
-    const float laneB = RidgeNoise::generate(wx + 180.0f, wz + 90.0f, 3, 0.55f, 0.085f, static_cast<int>(base + 32u));
-    const float laneC = RidgeNoise::generate(wx + 360.0f, wz + 180.0f, 2, 0.55f, 0.115f, static_cast<int>(base + 33u));
-    float branchLanes = std::max(0.0f,
-        laneA * 0.62f + laneB * 0.58f + laneC * 0.52f - 1.18f) * 2.5f;
+static CrackPolygon clipCrackPolygonHalfPlane(
+    const CrackPolygon &poly, float nx, float nz, float c)
+{
+    CrackPolygon out;
+    if (poly.empty())
+        return out;
+    out.reserve(poly.size() + 1);
+    for (size_t i = 0; i < poly.size(); ++i)
+    {
+        const CrackPoint &a = poly[i];
+        const CrackPoint &b = poly[(i + 1) % poly.size()];
+        const float da = a.x * nx + a.z * nz - c;
+        const float db = b.x * nx + b.z * nz - c;
+        const bool inA = da <= 0.0f;
+        const bool inB = db <= 0.0f;
+        if (inA)
+            out.push_back(a);
+        if (inA != inB)
+        {
+            const float denom = da - db;
+            if (std::fabs(denom) > 1.0e-12f)
+            {
+                const float t = da / denom;
+                out.push_back({
+                    a.x + (b.x - a.x) * t,
+                    a.z + (b.z - a.z) * t
+                });
+            }
+        }
+    }
 
-    const float ridge1 = RidgeNoise::generate(wx + 120.0f, wz + 120.0f, 3, 0.55f, 0.050f, static_cast<int>(base + 41u));
-    const float ridge2 = RidgeNoise::generate(wx + 340.0f, wz + 340.0f, 2, 0.50f, 0.090f, static_cast<int>(base + 42u));
-    float vascular = std::max(0.0f,
-        ridge1 * 0.78f + ridge2 * 0.68f - 1.10f) * 2.6f;
+    if (out.size() > 1)
+    {
+        CrackPolygon cleaned;
+        cleaned.reserve(out.size());
+        for (const CrackPoint &p : out)
+        {
+            if (!cleaned.empty())
+            {
+                const CrackPoint &q = cleaned.back();
+                const float dx = p.x - q.x;
+                const float dz = p.z - q.z;
+                if (dx * dx + dz * dz <= 1.0e-8f)
+                    continue;
+            }
+            cleaned.push_back(p);
+        }
+        if (cleaned.size() > 1)
+        {
+            const CrackPoint &first = cleaned.front();
+            const CrackPoint &last = cleaned.back();
+            const float dx = first.x - last.x;
+            const float dz = first.z - last.z;
+            if (dx * dx + dz * dz <= 1.0e-8f)
+                cleaned.pop_back();
+        }
+        out.swap(cleaned);
+    }
+    return out;
+}
 
-    const float fine = RidgeNoise::generate(wx + 70.0f, wz + 70.0f, 2, 0.50f, 0.165f, static_cast<int>(base + 51u));
-    float capillaries = std::max(0.0f, fine - 0.82f) * 3.5f;
+static void computeCrackVoronoiCells(
+    const CrackPolygon &domain,
+    const std::vector<CrackPoint> &seeds,
+    std::vector<CrackPolygon> &cells)
+{
+    cells.clear();
+    if (seeds.empty())
+    {
+        cells.push_back(domain);
+        return;
+    }
 
-    // Randomly fade parts of the network so veins fracture and disappear
-    // instead of tracing closed repeating cells.
-    const float gateNoise = FBMNoise::generate(
-        wx + 43.0f, wz - 29.0f, 3, 0.55f, 0.028f, static_cast<int>(base + 61u)) * 0.5f + 0.5f;
-    const float gate = 0.72f + 0.55f * smooth01(std::clamp(
-        (gateNoise - 0.22f) / 0.50f, 0.0f, 1.0f));
+    for (size_t i = 0; i < seeds.size(); ++i)
+    {
+        CrackPolygon cell = domain;
+        const CrackPoint &si = seeds[i];
+        const float si2 = si.x * si.x + si.z * si.z;
+        for (size_t j = 0; j < seeds.size(); ++j)
+        {
+            if (i == j)
+                continue;
+            const CrackPoint &sj = seeds[j];
+            const float nx = sj.x - si.x;
+            const float nz = sj.z - si.z;
+            if (nx * nx + nz * nz <= 1.0e-10f)
+                continue;
+            const float c =
+                (sj.x * sj.x + sj.z * sj.z - si2) * 0.5f;
+            cell = clipCrackPolygonHalfPlane(cell, nx, nz, c);
+            if (cell.size() < 3)
+                break;
+        }
+        if (cell.size() >= 3 &&
+            std::fabs(crackPolygonSignedArea(cell)) > 1.0e-4f)
+        {
+            cells.push_back(std::move(cell));
+        }
+    }
+}
 
-    const float field = std::max(voronoiVein * 0.95f,
-        std::max(vascular * 0.95f,
-                 std::max(branchLanes, capillaries * 0.85f)));
-    return std::clamp(field * gate, 0.0f, 1.0f);
+static float distancePointSegmentSq(
+    float px, float pz, float ax, float az, float bx, float bz)
+{
+    const float vx = bx - ax;
+    const float vz = bz - az;
+    const float len2 = vx * vx + vz * vz;
+    if (len2 <= 1.0e-12f)
+    {
+        const float dx = px - ax;
+        const float dz = pz - az;
+        return dx * dx + dz * dz;
+    }
+    const float t = std::clamp(
+        ((px - ax) * vx + (pz - az) * vz) / len2, 0.0f, 1.0f);
+    const float qx = ax + vx * t;
+    const float qz = az + vz * t;
+    const float dx = px - qx;
+    const float dz = pz - qz;
+    return dx * dx + dz * dz;
+}
+
+static bool crackEdgeOnPolygonBoundary(
+    const CrackPoint &a, const CrackPoint &b, const CrackPolygon &poly)
+{
+    if (poly.size() < 2)
+        return false;
+    const float mx = (a.x + b.x) * 0.5f;
+    const float mz = (a.z + b.z) * 0.5f;
+    for (size_t i = 0; i < poly.size(); ++i)
+    {
+        const CrackPoint &p = poly[i];
+        const CrackPoint &q = poly[(i + 1) % poly.size()];
+        if (distancePointSegmentSq(mx, mz, p.x, p.z, q.x, q.z) <= 4.0e-4f)
+            return true;
+    }
+    return false;
+}
+
+static uint64_t crackEdgeKey(const CrackPoint &a, const CrackPoint &b)
+{
+    auto quantize = [](float value)
+    {
+        return static_cast<uint32_t>(
+            std::clamp(static_cast<int>(std::lround(value * 32.0f)) + 16384,
+                       0, 32767));
+    };
+    uint32_t ax = quantize(a.x);
+    uint32_t az = quantize(a.z);
+    uint32_t bx = quantize(b.x);
+    uint32_t bz = quantize(b.z);
+    if (ax > bx || (ax == bx && az > bz))
+    {
+        std::swap(ax, bx);
+        std::swap(az, bz);
+    }
+    return static_cast<uint64_t>(ax) |
+           (static_cast<uint64_t>(az) << 16) |
+           (static_cast<uint64_t>(bx) << 32) |
+           (static_cast<uint64_t>(bz) << 48);
+}
+
+static std::vector<CrackPoint> generateCrackSeedsInPolygon(
+    const CrackPolygon &domain, float expectedCount, uint32_t &rng)
+{
+    std::vector<CrackPoint> points;
+    const int target = std::max(1, static_cast<int>(std::lround(expectedCount)));
+    points.reserve(static_cast<size_t>(target));
+    if (domain.empty())
+        return points;
+
+    float minX = domain[0].x;
+    float maxX = domain[0].x;
+    float minZ = domain[0].z;
+    float maxZ = domain[0].z;
+    for (const CrackPoint &p : domain)
+    {
+        minX = std::min(minX, p.x);
+        maxX = std::max(maxX, p.x);
+        minZ = std::min(minZ, p.z);
+        maxZ = std::max(maxZ, p.z);
+    }
+
+    auto next01 = [&rng]()
+    {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return static_cast<float>(rng >> 8) * (1.0f / 16777216.0f);
+    };
+
+    const int maxAttempts = target * 128;
+    for (int attempt = 0;
+         attempt < maxAttempts && static_cast<int>(points.size()) < target;
+         ++attempt)
+    {
+        const float x = minX + (maxX - minX) * next01();
+        const float z = minZ + (maxZ - minZ) * next01();
+        if (crackPointInsidePolygon(domain, x, z))
+            points.push_back({x, z});
+    }
+    return points;
+}
+
+// Implements the recursive Voronoi desiccation-crack algorithm:
+//   RecursiveVoronoi(iteration, points, outerVertices):
+//     build Voronoi partition inside outerVertices using the seeds of this
+//     order; emit its internal edges as cracks; recurse into every cell with
+//     the denser seed list of the next order.
+// Each recursive cell is clipped by its parent boundaries, so secondary and
+// tertiary cracks terminate on higher-order cracks as T-junctions.
+static void partitionRecursiveVoronoiCracks(
+    const CrackPolygon &parentCell,
+    int iteration,
+    int maxIterations,
+    const std::vector<std::vector<CrackPoint>> &levelSeeds,
+    std::unordered_set<uint64_t> &seenEdges,
+    std::vector<CrackSegment> &segments)
+{
+    if (iteration > maxIterations || parentCell.size() < 3)
+        return;
+    if (std::fabs(crackPolygonSignedArea(parentCell)) < 0.25f)
+        return;
+
+    std::vector<CrackPoint> localSeeds;
+    if (iteration >= 1 && iteration <= static_cast<int>(levelSeeds.size()))
+    {
+        for (const CrackPoint &p : levelSeeds[iteration - 1])
+        {
+            if (crackPointInsidePolygon(parentCell, p.x, p.z))
+                localSeeds.push_back(p);
+        }
+    }
+
+    std::vector<CrackPolygon> cells;
+    computeCrackVoronoiCells(parentCell, localSeeds, cells);
+    if (cells.empty())
+        return;
+
+    const float relativeWidth = std::max(
+        0.20f,
+        1.0f - Setting::hellPillarCrackOrderWidthStep *
+                   static_cast<float>(iteration - 1));
+    const float halfWidth =
+        Setting::hellPillarCrackPrimaryHalfWidth * relativeWidth;
+
+    for (const CrackPolygon &cell : cells)
+    {
+        if (cell.size() < 3)
+            continue;
+        for (size_t i = 0; i < cell.size(); ++i)
+        {
+            const CrackPoint &a = cell[i];
+            const CrackPoint &b = cell[(i + 1) % cell.size()];
+            const float ex = b.x - a.x;
+            const float ez = b.z - a.z;
+            if (ex * ex + ez * ez < 0.04f)
+                continue;
+            if (crackEdgeOnPolygonBoundary(a, b, parentCell))
+                continue;
+            const uint64_t key = crackEdgeKey(a, b);
+            if (!seenEdges.insert(key).second)
+                continue;
+            segments.push_back({
+                a.x, a.z, b.x, b.z, halfWidth, iteration
+            });
+        }
+    }
+
+    if (iteration >= maxIterations)
+        return;
+    for (const CrackPolygon &cell : cells)
+    {
+        partitionRecursiveVoronoiCracks(
+            cell, iteration + 1, maxIterations,
+            levelSeeds, seenEdges, segments);
+    }
+}
+
+static PillarCrackNetwork buildPillarCrackNetwork(
+    const PillarDef &pillar, int cellX, int cellZ, int pillarIndex,
+    uint32_t seedBase)
+{
+    PillarCrackNetwork network;
+    const uint32_t pillarSeed = hashHellCoords(
+        cellX * 131 + pillarIndex * 977,
+        cellZ * 57 - pillarIndex * 613,
+        seedBase + 5400u);
+
+    constexpr int kDomainSides = 28;
+    constexpr float kTwoPi = 6.28318530718f;
+    const float domainRadius =
+        pillar.radius * Setting::hellPillarCrackDomainScale + 1.5f;
+    const float rotation = hashHellFloat(
+        cellX + pillarIndex * 37,
+        cellZ - pillarIndex * 91,
+        seedBase + 5401u) * kTwoPi;
+
+    CrackPolygon domain;
+    domain.reserve(kDomainSides);
+    for (int k = 0; k < kDomainSides; ++k)
+    {
+        const float angle =
+            rotation + static_cast<float>(k) *
+                           (kTwoPi / static_cast<float>(kDomainSides));
+        domain.push_back({
+            std::cos(angle) * domainRadius,
+            std::sin(angle) * domainRadius
+        });
+    }
+
+    const float domainArea = std::fabs(crackPolygonSignedArea(domain));
+    const int iterations = std::max(1, Setting::hellPillarCrackIterations);
+    std::vector<std::vector<CrackPoint>> levelSeeds(
+        static_cast<size_t>(iterations));
+
+    uint32_t rng = pillarSeed | 1u;
+    float density = Setting::hellPillarCrackPrimaryDensity;
+    for (int level = 0; level < iterations; ++level)
+    {
+        levelSeeds[level] = generateCrackSeedsInPolygon(
+            domain, density * domainArea, rng);
+        density *= Setting::hellPillarCrackDensityMultiplier;
+    }
+
+    std::unordered_set<uint64_t> seenEdges;
+    seenEdges.reserve(256);
+    partitionRecursiveVoronoiCracks(
+        domain, 1, iterations, levelSeeds, seenEdges, network.segments);
+    network.built = true;
+    return network;
+}
+
+static bool isPillarCrackColumn(
+    const PillarCrackNetwork &network, float dx, float dz)
+{
+    for (const CrackSegment &segment : network.segments)
+    {
+        if (distancePointSegmentSq(
+                dx, dz, segment.ax, segment.az, segment.bx, segment.bz) <=
+            segment.halfWidth * segment.halfWidth)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 PillarColumnSample samplePillarColumn(float worldX, float worldZ)
@@ -585,11 +939,17 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
 
     static thread_local PillarLayout cachedLayout{};
     static thread_local bool hasCachedLayout = false;
+    static thread_local PillarCrackNetwork crackNetworks[16];
     if (!hasCachedLayout || cachedLayout.cellX != cellX ||
         cachedLayout.cellZ != cellZ || cachedLayout.seed != seedBase)
     {
         cachedLayout = buildPillarLayout(cellX, cellZ, seedBase);
         hasCachedLayout = true;
+        for (PillarCrackNetwork &network : crackNetworks)
+        {
+            network.built = false;
+            network.segments.clear();
+        }
     }
     const PillarLayout &layout = cachedLayout;
 
@@ -645,14 +1005,16 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
             0.90f, 1.18f);
         const float effectiveTowerRadius = radius * radiusScale;
 
-        // Lava-floor-style fracture network (warped Voronoi veins + ridge
-        // branches + capillaries). Per-pillar threshold jitter varies crack
-        // density so every pillar gets its own random crack layout.
-        const float pillarCrack = getPillarCrackIntensity(
-            worldX, worldZ, px, pz, j, seedBase);
-        const float crackThreshold = Setting::hellPillarCrackThreshold +
-            (pillarRand(5440, j) - 0.5f) * 0.10f;
-        const bool onCrack = pillarCrack > crackThreshold;
+        // Recursive Voronoi desiccation-crack network, generated once per
+        // pillar and then queried for this column. Primary, secondary, and
+        // tertiary cracks have progressively thinner widths.
+        PillarCrackNetwork &crackNetwork = crackNetworks[j];
+        if (!crackNetwork.built)
+        {
+            crackNetwork = buildPillarCrackNetwork(
+                towerDef, cellX, cellZ, j, seedBase);
+        }
+        const bool onCrack = isPillarCrackColumn(crackNetwork, dx, dz);
 
         // Cut a real 1-block-deep horizontal groove into the pillar face:
         // crack columns lose one block of footprint radius, so the outer

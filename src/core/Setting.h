@@ -422,13 +422,16 @@ public:
   static constexpr float hellPillarLedgeMaxLevels      = 4.0f;
   static constexpr float hellPillarLedgeMinStep        = 4.0f;
   static constexpr float hellPillarLedgeMaxStep        = 8.0f;
-  // Lava-floor-style pillar cracks: warped Voronoi veins + stacked ridge
-  // branches + fine capillaries, thresholded into recessed basalt grooves.
-  static constexpr float hellPillarCrackScale          = 0.090f; // Voronoi vein cell frequency
-  static constexpr float hellPillarCrackWidth          = 0.060f; // Voronoi vein width (edge distance)
-  static constexpr float hellPillarCrackWarpStrength   = 6.0f;   // organic meander of crack network
-  static constexpr float hellPillarCrackThreshold      = 0.82f;  // vein intensity cutoff
-  static constexpr float hellPillarCrackDepth          = 1.0f;   // blocks recessed into the rock
+  // Recursive Voronoi desiccation cracks: a primary Voronoi partition is
+  // recursively refined inside every resulting cell, with thinner cracks of
+  // higher order (width ratio 1.0 : 0.8 : 0.6 for orders 1 : 2 : 3).
+  static constexpr int   hellPillarCrackIterations          = 3;
+  static constexpr float hellPillarCrackPrimaryDensity      = 0.00045f; // primary seeds per block^2
+  static constexpr float hellPillarCrackDensityMultiplier   = 4.0f;     // seed density multiplier per order
+  static constexpr float hellPillarCrackPrimaryHalfWidth    = 0.50f;    // order-1 crack half-width (blocks)
+  static constexpr float hellPillarCrackOrderWidthStep      = 0.20f;    // -20% relative width per order
+  static constexpr float hellPillarCrackDomainScale         = 1.22f;    // domain radius / pillar radius
+  static constexpr float hellPillarCrackDepth               = 1.0f;     // blocks recessed into the rock
   static constexpr float hellPillarBasaltPatchThreshold = 0.12f; // FBM contour for basalt patches
   static constexpr float hellPillarBaseTransitionHeight = 32.0f; // random stone/hell mix at base
 
