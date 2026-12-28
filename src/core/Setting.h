@@ -428,10 +428,17 @@ public:
   static constexpr int   hellPillarCrackIterations          = 3;
   static constexpr float hellPillarCrackPrimaryDensity      = 0.00045f; // primary seeds per block^2
   static constexpr float hellPillarCrackDensityMultiplier   = 4.0f;     // seed density multiplier per order
-  static constexpr float hellPillarCrackPrimaryHalfWidth    = 0.50f;    // order-1 crack half-width (blocks)
+  static constexpr float hellPillarCrackPrimaryHalfWidth    = 1.20f;    // order-1 crack half-width (blocks)
   static constexpr float hellPillarCrackOrderWidthStep      = 0.20f;    // -20% relative width per order
   static constexpr float hellPillarCrackDomainScale         = 1.22f;    // domain radius / pillar radius
-  static constexpr float hellPillarCrackDepth               = 1.0f;     // blocks recessed into the rock
+  static constexpr float hellPillarCrackDepth               = 2.0f;     // blocks recessed into the rock
+  // Domain warp bends straight Voronoi edges into jagged fracture lines.
+  static constexpr float hellPillarCrackWarpAmplitude       = 2.30f;
+  static constexpr float hellPillarCrackWarpScale           = 0.032f;
+  static constexpr float hellPillarCrackWarpDetailAmplitude = 0.75f;
+  static constexpr float hellPillarCrackWarpDetailScale     = 0.115f;
+  // Fraction of a crack's width occupied by the dark/deep vein core.
+  static constexpr float hellPillarCrackCoreFraction        = 0.45f;
   static constexpr float hellPillarBasaltPatchThreshold = 0.12f; // FBM contour for basalt patches
   static constexpr float hellPillarBaseTransitionHeight = 32.0f; // random stone/hell mix at base
 

@@ -42,7 +42,9 @@ struct PillarColumnSample
 {
     float mask = 0.0f;      // 0 = outside Pillar Stone biome, 0..1 = biome intensity
     int extraHeight = 0;    // blocks added above the normal hell floor
-    bool crack = false;     // basalt crack column, recessed 1 block inward + lower
+    bool crack = false;     // basalt crack column, recessed inward + lowered
+    int crackOrder = 0;     // 1 = primary, 2 = secondary, 3 = tertiary
+    bool crackCore = false; // deep vein core inside the crack groove
     bool basalt = false;    // exposed pillar surface uses basalt
 };
 
@@ -938,19 +940,58 @@ static PillarCrackNetwork buildPillarCrackNetwork(
     return network;
 }
 
-static bool isPillarCrackColumn(
-    const PillarCrackNetwork &network, float dx, float dz)
+struct PillarCrackHit
 {
+    int order = 0;
+    float ratio = 1.0f; // distance / halfWidth, <= 1 means inside the crack
+};
+
+// Warp world-space query coordinates with fractal noise so straight Voronoi
+// edges become jagged fracture lines. The warp is continuous, so junctions
+// remain connected across segments and pillars.
+static PillarCrackHit evaluatePillarCrack(
+    const PillarCrackNetwork &network, float worldX, float worldZ,
+    float dx, float dz)
+{
+    const float warpX =
+        FBMNoise::generate(
+            worldX, worldZ, 2, 0.55f,
+            Setting::hellPillarCrackWarpScale,
+            Setting::seed + 5407) * Setting::hellPillarCrackWarpAmplitude +
+        FBMNoise::generate(
+            worldX + 137.0f, worldZ - 91.0f, 2, 0.5f,
+            Setting::hellPillarCrackWarpDetailScale,
+            Setting::seed + 5408) * Setting::hellPillarCrackWarpDetailAmplitude;
+    const float warpZ =
+        FBMNoise::generate(
+            worldX + 311.0f, worldZ + 173.0f, 2, 0.55f,
+            Setting::hellPillarCrackWarpScale,
+            Setting::seed + 5409) * Setting::hellPillarCrackWarpAmplitude +
+        FBMNoise::generate(
+            worldX - 59.0f, worldZ + 223.0f, 2, 0.5f,
+            Setting::hellPillarCrackWarpDetailScale,
+            Setting::seed + 5410) * Setting::hellPillarCrackWarpDetailAmplitude;
+
+    const float wx = dx + warpX;
+    const float wz = dz + warpZ;
+
+    PillarCrackHit hit;
+    float bestRatioSq = 1.0f;
     for (const CrackSegment &segment : network.segments)
     {
-        if (distancePointSegmentSq(
-                dx, dz, segment.ax, segment.az, segment.bx, segment.bz) <=
-            segment.halfWidth * segment.halfWidth)
+        const float distSq = distancePointSegmentSq(
+            wx, wz, segment.ax, segment.az, segment.bx, segment.bz);
+        const float invWidth = 1.0f / std::max(0.01f, segment.halfWidth);
+        const float ratioSq = distSq * invWidth * invWidth;
+        if (ratioSq <= bestRatioSq)
         {
-            return true;
+            bestRatioSq = ratioSq;
+            hit.order = segment.order;
         }
     }
-    return false;
+    if (hit.order > 0)
+        hit.ratio = std::sqrt(bestRatioSq);
+    return hit;
 }
 
 PillarColumnSample samplePillarColumn(float worldX, float worldZ)
@@ -1004,6 +1045,8 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
     float bestInside = 0.0f;
     int bestExtra = 0;
     bool bestCrack = false;
+    int bestCrackOrder = 0;
+    bool bestCrackCore = false;
     bool bestBasalt = false;
 
     // Only actual pillar columns belong to the biome now. Non-tower columns
@@ -1048,13 +1091,19 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
             crackNetwork = buildPillarCrackNetwork(
                 towerDef, cellX, cellZ, j, seedBase);
         }
-        const bool onCrack = isPillarCrackColumn(crackNetwork, dx, dz);
+        const PillarCrackHit crackHit = evaluatePillarCrack(
+            crackNetwork, worldX, worldZ, dx, dz);
+        const bool onCrack = crackHit.order > 0;
+        const bool crackCore = onCrack &&
+            crackHit.ratio <= Setting::hellPillarCrackCoreFraction;
 
-        // Cut a real 1-block-deep horizontal groove into the pillar face:
-        // crack columns lose one block of footprint radius, so the outer
-        // shell vanishes and exposes the recessed basalt wall behind it.
+        // Cut a real groove into the pillar face. Primary cracks recess the
+        // deepest/widest, secondary and tertiary progressively shallower so
+        // the hierarchy reads as branching fracture veins on the walls.
+        const float orderGrooveScale = crackHit.order <= 1 ? 1.0f
+            : (crackHit.order == 2 ? 0.75f : 0.50f);
         const float groove = onCrack
-            ? std::max(0.0f, Setting::hellPillarCrackDepth)
+            ? std::max(0.0f, Setting::hellPillarCrackDepth * orderGrooveScale)
             : 0.0f;
         const float inside = effectiveTowerRadius - groove - dist;
         if (inside <= bestInside)
@@ -1132,7 +1181,8 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
 
         int pillarHeight = static_cast<int>(std::floor(rawHeight));
         const int crackDepth = std::max(
-            1, static_cast<int>(std::round(Setting::hellPillarCrackDepth)));
+            1, static_cast<int>(std::round(
+                   Setting::hellPillarCrackDepth * orderGrooveScale)));
         if (cliff >= 0.999f)
         {
             const int minFull = Setting::hellPillarMinHeight;
@@ -1150,12 +1200,16 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
         bestInside = inside;
         bestExtra = std::max(0, pillarHeight);
         bestCrack = onCrack && bestExtra > 0;
+        bestCrackOrder = bestCrack ? crackHit.order : 0;
+        bestCrackCore = bestCrack && crackCore;
         bestBasalt = basaltSurface && bestExtra > 0;
     }
 
     out.mask = bestExtra > 0 ? 1.0f : 0.0f;
     out.extraHeight = std::max(0, bestExtra);
     out.crack = bestCrack;
+    out.crackOrder = bestCrackOrder;
+    out.crackCore = bestCrackCore;
     out.basalt = bestBasalt;
     cached = out;
     return cached;
@@ -1645,7 +1699,15 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
             BlockType body = BlockType::Stone;
             if (pillar.crack)
             {
-                body = BlockType::Basalt;
+                // Dark basalt groove walls, with a recessed vein core:
+                // primary/secondary cracks expose molten lava, tertiary
+                // cracks cool to obsidian.
+                if (pillar.crackCore)
+                    body = (pillar.crackOrder <= 2)
+                        ? BlockType::Lava
+                        : BlockType::Obsidian;
+                else
+                    body = BlockType::Basalt;
             }
             else
             {
