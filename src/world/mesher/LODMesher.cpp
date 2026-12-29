@@ -164,7 +164,8 @@ namespace
     // of the topmost stem segment when it reaches the body (so pillar and body
     // stay connected), otherwise the original contBot.
     int scanHourglassStemSpans(int wx, int wz, int floorH, int contBot,
-                               int stride, bool expandStemSpanTop, float pDepth, LODColumn &col)
+                               int stride, bool expandStemSpanTop, float pDepth,
+                               bool volcanic, LODColumn &col)
     {
         const int stemTop = contBot;
         // Shared with voxel generation and collision: the stem reaches down to
@@ -203,7 +204,9 @@ namespace
                     // sample boundary so a single solid sample still produces a
                     // visible quad instead of a zero-height span.
                     const int spanTop = std::min(stemSpanTop + spanTopExtend, stemTop);
-                    col.spans.push_back({spanTop, stemSpanBot, BlockType::Stone, true, true});
+                    col.spans.push_back({spanTop, stemSpanBot,
+                                         volcanic ? BlockType::Basalt : BlockType::Stone,
+                                         true, true, volcanic});
                     stemSpanBot = -1;
                     stemSpanTop = -1;
                 }
@@ -224,6 +227,102 @@ namespace
 
         const bool stemReachesContinent = stemSpanBot != -1 && stemSpanTop >= stemTop - vertStep;
         return stemReachesContinent ? stemSpanBot : contBot;
+    }
+
+    // Append the continent spans (including detached stem segments) and any
+    // detached inward spikes for one LOD column. Spike sections that touch the
+    // continent are merged into its top span so no double faces are emitted.
+    void appendContinentSpans(const TerrainColumnSample &s, int wx, int wz, int stride,
+                              bool expandStemSpanTop, LODColumn &col)
+    {
+        const bool volcanic = s.volcanic || s.volcanicSpike;
+        struct RawInterval
+        {
+            int bottom = 0;
+            int top = 0;
+            bool topIsSpike = false;
+            bool topIsDesertSpike = false;
+        };
+        RawInterval intervals[kMaxVolcanicSpikeSpans + kMaxDesertSpikeSpans + 1];
+        int count = 0;
+
+        if (s.volcanicStomach && s.stomachFloorY > s.floorH)
+        {
+            col.spans.push_back({s.stomachFloorY, s.floorH + 1,
+                                 s.stomachFloorSurface, true, true, true});
+        }
+        if (s.contTop > 0 && s.contTop >= s.contBot)
+        {
+            if (s.volcanicStomach && s.stomachCeilingY > s.contBot && s.stomachCeilingY <= s.contTop)
+            {
+                intervals[count++] = {s.stomachCeilingY, s.contTop, false, false};
+            }
+            else if (!s.volcanicStomach)
+            {
+                const int finalContinentBot = scanHourglassStemSpans(
+                    wx, wz, s.floorH, s.contBot, stride, expandStemSpanTop,
+                    s.pDepth, volcanic, col);
+                intervals[count++] = {finalContinentBot, s.contTop, false, false};
+            }
+        }
+        for (int i = 0; i < s.volcanicSpikeSpanCount && i < kMaxVolcanicSpikeSpans; ++i)
+        {
+            const VolcanicSpikeSpan &spike = s.volcanicSpikeSpans[i];
+            if (spike.topY >= spike.bottomY)
+                intervals[count++] = {spike.bottomY, spike.topY, true, false};
+        }
+        for (int i = 0; i < s.desertSpikeSpanCount && i < kMaxDesertSpikeSpans; ++i)
+        {
+            const DesertSpikeSpan &spike = s.desertSpikeSpans[i];
+            if (spike.topY >= spike.bottomY)
+                intervals[count++] = {spike.bottomY, spike.topY, false, true};
+        }
+        if (count == 0)
+            return;
+
+        std::sort(intervals, intervals + count,
+                  [](const RawInterval &a, const RawInterval &b)
+                  {
+                      return a.bottom < b.bottom ||
+                             (a.bottom == b.bottom && a.top < b.top);
+                  });
+
+        RawInterval merged[kMaxVolcanicSpikeSpans + kMaxDesertSpikeSpans + 1];
+        int mergedCount = 0;
+        for (int i = 0; i < count; ++i)
+        {
+            const RawInterval &cur = intervals[i];
+            if (mergedCount > 0 &&
+                cur.bottom <= merged[mergedCount - 1].top + 1)
+            {
+                RawInterval &last = merged[mergedCount - 1];
+                if (cur.top > last.top)
+                {
+                    last.top = cur.top;
+                    last.topIsSpike = cur.topIsSpike;
+                    last.topIsDesertSpike = cur.topIsDesertSpike;
+                }
+                else if (cur.top == last.top)
+                {
+                    last.topIsSpike = last.topIsSpike || cur.topIsSpike;
+                    last.topIsDesertSpike = last.topIsDesertSpike || cur.topIsDesertSpike;
+                }
+                last.bottom = std::min(last.bottom, cur.bottom);
+                continue;
+            }
+            merged[mergedCount++] = cur;
+        }
+
+        for (int i = 0; i < mergedCount; ++i)
+        {
+            const RawInterval &m = merged[i];
+            BlockType surfaceType = s.contSurface;
+            if (m.topIsSpike)
+                surfaceType = BlockType::Obsidian;
+            else if (m.topIsDesertSpike)
+                surfaceType = BlockType::Sand;
+            col.spans.push_back({m.top, m.bottom, surfaceType, true, true, volcanic});
+        }
     }
 
     // Emit vertical quad along Z plane (facing +Z if !isBackFace, -Z if isBackFace)
@@ -260,6 +359,252 @@ namespace
         }
 
         pushQuadIndices(indexBuffer, base, 0, 1, 2, 3);
+    }
+
+
+    struct LODInterval
+    {
+        int bottom = 0;
+        int top = 0;
+    };
+
+    // Subtract the neighbour column's solid spans from one column span.
+    // Returns the still-exposed inclusive block intervals.
+    void collectExposedIntervals(const LODColumn &neighbor,
+                                 const LODSpan &span,
+                                 std::vector<LODInterval> &out)
+    {
+        out.clear();
+        std::vector<LODInterval> covered;
+        covered.reserve(neighbor.spans.size());
+        for (const auto &nSpan : neighbor.spans)
+        {
+            const int a = std::max(span.bottomY, nSpan.bottomY);
+            const int b = std::min(span.topY, nSpan.topY);
+            if (a <= b)
+                covered.push_back({a, b});
+        }
+        if (covered.empty())
+        {
+            out.push_back({span.bottomY, span.topY});
+            return;
+        }
+
+        std::sort(covered.begin(), covered.end(),
+                  [](const LODInterval &a, const LODInterval &b)
+                  {
+                      return a.bottom < b.bottom ||
+                             (a.bottom == b.bottom && a.top < b.top);
+                  });
+
+        int cursor = span.bottomY;
+        int curBot = covered[0].bottom;
+        int curTop = covered[0].top;
+        auto flushCovered = [&]()
+        {
+            if (curBot > cursor)
+                out.push_back({cursor, curBot - 1});
+            if (curTop + 1 > cursor)
+                cursor = curTop + 1;
+        };
+
+        for (size_t i = 1; i < covered.size(); ++i)
+        {
+            if (covered[i].bottom <= curTop + 1)
+            {
+                curTop = std::max(curTop, covered[i].top);
+            }
+            else
+            {
+                flushCovered();
+                curBot = covered[i].bottom;
+                curTop = covered[i].top;
+            }
+        }
+        flushCovered();
+        if (cursor <= span.topY)
+            out.push_back({cursor, span.topY});
+    }
+
+    // Emit a vertical side face interval using the same material layering as
+    // chunk generation for Hell Pillar Stone columns, so summit Grass/Dirt,
+    // volcanic base transition and Basalt side veins stay visible at LOD.
+    void emitLODSideInterval(const LODColumn &col, const LODSpan &span,
+                             bool pillarSpan, int aY, int bY, int stride,
+                             float borderCoord, bool isXAxis, bool isBackFace,
+                             float minX, float maxX, float minZ, float maxZ,
+                             std::vector<float> &outVertices,
+                             std::vector<unsigned int> &outIndices)
+    {
+        if (aY > bY)
+            return;
+
+        auto emitSegment = [&](int y0, int y1, BlockType type)
+        {
+            if (y0 > y1)
+                return;
+            const float fy0 = static_cast<float>(y0);
+            const float fy1 = static_cast<float>(y1 + 1);
+            if (isXAxis)
+                emitSideQuadX(outVertices, outIndices, borderCoord, fy0, fy1,
+                              minZ, maxZ, isBackFace, type);
+            else
+                emitSideQuadZ(outVertices, outIndices, borderCoord, minX, maxX,
+                              fy0, fy1, isBackFace, type);
+        };
+
+        if (span.volcanic && !pillarSpan)
+        {
+            int cursor = bY;
+            int runTop = -1;
+            int runBot = -1;
+            BlockType runType = BlockType::Air;
+            auto flushRun = [&]()
+            {
+                if (runTop >= 0 && runBot <= runTop)
+                    emitSegment(runBot, runTop, runType);
+                runTop = -1;
+                runBot = -1;
+            };
+
+            while (cursor >= aY)
+            {
+                const int step = (cursor > bY - 3) ? 1 : std::max(1, stride);
+                const int low = std::max(aY, cursor - step + 1);
+                const BlockType type = VolcanicMountain::sampleSolidBlock(
+                    col.worldX, col.worldZ, cursor);
+                if (type == BlockType::Air)
+                {
+                    flushRun();
+                    cursor = low - 1;
+                    continue;
+                }
+                if (runTop < 0)
+                {
+                    runType = type;
+                    runTop = cursor;
+                    runBot = low;
+                }
+                else if (type == runType)
+                {
+                    runBot = low;
+                }
+                else
+                {
+                    flushRun();
+                    runType = type;
+                    runTop = cursor;
+                    runBot = low;
+                }
+                cursor = low - 1;
+            }
+            flushRun();
+            return;
+        }
+
+        if (!pillarSpan)
+        {
+            emitSegment(aY, bY, lodSideBlockType(span.topY, span.surfaceType));
+            return;
+        }
+
+        const int dynFloor = col.dynamicFloorH;
+        if (aY < dynFloor)
+        {
+            const int lo = aY;
+            const int hi = std::min(bY, dynFloor - 1);
+            if (lo <= hi)
+                emitSegment(lo, hi, BlockType::Basalt);
+        }
+
+        int lo = std::max(aY, dynFloor);
+        int hi = bY;
+        if (lo > hi)
+            return;
+
+        // Sample the top four blocks per-block so the 1-block grass side and
+        // 3-block dirt layer under it are not skipped by the LOD stride.
+        int cursor = hi;
+        int runTop = -1;
+        int runBot = -1;
+        BlockType runType = BlockType::Air;
+        auto flushRun = [&]()
+        {
+            if (runTop >= 0 && runBot <= runTop)
+                emitSegment(runBot, runTop, runType);
+            runTop = -1;
+            runBot = -1;
+        };
+
+        while (cursor >= lo)
+        {
+            const int step = (cursor > hi - 4) ? 1 : std::max(1, stride);
+            const int low = std::max(lo, cursor - step + 1);
+            BlockType type = HellTerrain::samplePillarBlockAt(
+                col.worldX, col.worldZ, cursor, col.dynamicFloorH);
+            if (type == BlockType::Air)
+            {
+                flushRun();
+                cursor = low - 1;
+                continue;
+            }
+
+            if (runTop < 0)
+            {
+                runType = type;
+                runTop = cursor;
+                runBot = low;
+            }
+            else if (type == runType)
+            {
+                runBot = low;
+            }
+            else
+            {
+                flushRun();
+                runType = type;
+                runTop = cursor;
+                runBot = low;
+            }
+            cursor = low - 1;
+        }
+        flushRun();
+    }
+
+    // Emit a complete vertical wall for a span (used on real tile borders).
+    void emitLODFullWall(const LODColumn &col, const LODSpan &span,
+                         bool pillarSpan, int stride,
+                         float borderCoord, bool isXAxis, bool isBackFace,
+                         float minX, float maxX, float minZ, float maxZ,
+                         std::vector<float> &outVertices,
+                         std::vector<unsigned int> &outIndices)
+    {
+        emitLODSideInterval(col, span, pillarSpan,
+                            span.bottomY, span.topY, stride,
+                            borderCoord, isXAxis, isBackFace,
+                            minX, maxX, minZ, maxZ,
+                            outVertices, outIndices);
+    }
+
+    // Emit all side walls of a span that are not covered by the neighbour.
+    void emitLODSideAgainstNeighbor(const LODColumn &col, const LODSpan &span,
+                                    bool pillarSpan, int stride,
+                                    const LODColumn &neighbor,
+                                    float borderCoord, bool isXAxis, bool isBackFace,
+                                    float minX, float maxX, float minZ, float maxZ,
+                                    std::vector<float> &outVertices,
+                                    std::vector<unsigned int> &outIndices)
+    {
+        std::vector<LODInterval> exposed;
+        collectExposedIntervals(neighbor, span, exposed);
+        for (const auto &interval : exposed)
+        {
+            emitLODSideInterval(col, span, pillarSpan,
+                                interval.bottom, interval.top, stride,
+                                borderCoord, isXAxis, isBackFace,
+                                minX, maxX, minZ, maxZ,
+                                outVertices, outIndices);
+        }
     }
 
 } // anonymous namespace
@@ -300,25 +645,21 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
     auto scanColumn = [&](int wx, int wz) -> LODColumn
     {
         LODColumn col;
+        col.worldX = wx;
+        col.worldZ = wz;
         const TerrainColumnSample s = TerrainGenerator::sampleColumnAt(wx, wz);
+        col.dynamicFloorH = s.dynamicFloorH;
+        col.hasPillar = s.hasPillar;
 
-        // Tier 1 Hell Floor span: 0..floorH
+        // Tier 1 Hell Floor span: 0..floorH (pillars are part of floorH)
         col.spans.push_back({s.floorH, 0, s.hellSurface, false, true});
 
-        // Tier 2 Continent + Hourglass stem
-        if (s.contTop > 0 && s.contTop >= s.contBot)
-        {
-            const int finalContinentBot =
-                scanHourglassStemSpans(wx, wz, s.floorH, s.contBot, stride, false, s.pDepth, col);
-            col.spans.push_back({s.contTop, finalContinentBot, s.contSurface, true, true});
-        }
+        // Tier 2 Continent + Hourglass stem (+ volcanic spikes)
+        appendContinentSpans(s, wx, wz, stride, false, col);
 
         return col;
     };
 
-    // Pre-sample the tile once. Columns are referenced instead of copied, so
-    // no per-query allocation happens. Tile borders emit a full wall and never
-    // read the neighbouring column, so no outside ring is needed.
     LODColumn grid[GRID_SIZE][GRID_SIZE];
     for (int gx = 0; gx < GRID_SIZE; ++gx)
     {
@@ -333,7 +674,6 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
         return grid[gx][gz];
     };
 
-    // Emit faces for all columns
     for (int lx = 0; lx < GRID_SIZE; ++lx)
     {
         const float minX = static_cast<float>(baseWorldX + lx * stride);
@@ -348,153 +688,89 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
             if (col.spans.empty())
                 continue;
 
-            for (const auto &span : col.spans)
+            for (size_t spanIndex = 0; spanIndex < col.spans.size(); ++spanIndex)
             {
-                const float topY = static_cast<float>(span.topY + stride);
+                const LODSpan &span = col.spans[spanIndex];
+                const bool pillarSpan = col.hasPillar && spanIndex == 0;
+                // span.topY is the highest solid block, so its top face is +1.
+                const float topY = static_cast<float>(span.topY + 1);
                 const float botY = static_cast<float>(span.bottomY);
 
-                // Force a complete wall on the actual tile boundary.
-                //
-                // At a real tile boundary we must not trust the sampled border
-                // column. The adjacent tile may be using a different LOD/stride.
-                //
-                // Full wall guarantees that the LOD transition has overlapping
-                // geometry instead of relying on neighbor coverage.
-                auto emitFullBoundaryWall =
-                    [&](float borderCoord, bool isXAxis, bool isBackFace)
-                {
-                    if (botY >= topY)
-                        return;
+                emitTopQuad(outVertices, outIndices, minX, maxX, minZ, maxZ,
+                            topY, span.surfaceType);
 
-                    BlockType sideType = lodSideBlockType(span.topY, span.surfaceType);
-
-                    if (isXAxis)
-                    {
-                        emitSideQuadX(
-                            outVertices,
-                            outIndices,
-                            borderCoord,
-                            botY,
-                            topY,
-                            minZ,
-                            maxZ,
-                            isBackFace,
-                            sideType);
-                    }
-                    else
-                    {
-                        emitSideQuadZ(
-                            outVertices,
-                            outIndices,
-                            borderCoord,
-                            minX,
-                            maxX,
-                            botY,
-                            topY,
-                            isBackFace,
-                            sideType);
-                    }
-                };
-
-                // Top quad
-                emitTopQuad(outVertices, outIndices, minX, maxX, minZ, maxZ, topY, span.surfaceType);
-
-                // Bottom quad (for floating continent bodies)
                 if (span.needsBottomCap)
                 {
-                    BlockType botType = (span.bottomY >= 270) ? BlockType::Stone : BlockType::Stone;
-                    emitBottomQuad(outVertices, outIndices, minX, maxX, minZ, maxZ, botY, botType);
+                    BlockType botType = BlockType::Stone;
+                    if (span.volcanic)
+                    {
+                        botType = VolcanicMountain::sampleSolidBlock(
+                            col.worldX, col.worldZ, span.bottomY);
+                        if (botType == BlockType::Air)
+                            botType = BlockType::Basalt;
+                    }
+                    emitBottomQuad(outVertices, outIndices, minX, maxX, minZ, maxZ,
+                                   botY, botType);
                 }
-
-                // Helper to emit exposed vertical side faces
-                auto emitSideAgainstNeighbor = [&](const LODColumn &nCol, float borderCoord, bool isXAxis, bool isBackFace)
-                {
-                    int exposedBot = -1;
-                    int exposedTop = -1;
-
-                    auto closeExposed = [&](int eBot, int eTop)
-                    {
-                        if (eBot < 0 || eTop < eBot)
-                            return;
-                        float y0 = static_cast<float>(eBot);
-                        float y1 = static_cast<float>(eTop + stride);
-                        BlockType sideType = lodSideBlockType(eTop, span.surfaceType);
-                        if (isXAxis)
-                            emitSideQuadX(outVertices, outIndices, borderCoord, y0, y1, minZ, maxZ, isBackFace, sideType);
-                        else
-                            emitSideQuadZ(outVertices, outIndices, borderCoord, minX, maxX, y0, y1, isBackFace, sideType);
-                    };
-
-                    for (int y = span.bottomY; y <= span.topY; y += stride)
-                    {
-                        bool neighborCovered = false;
-                        for (const auto &nSpan : nCol.spans)
-                        {
-                            if (y >= nSpan.bottomY && y <= nSpan.topY)
-                            {
-                                neighborCovered = true;
-                                break;
-                            }
-                        }
-
-                        if (!neighborCovered)
-                        {
-                            if (exposedBot == -1)
-                                exposedBot = y;
-                            exposedTop = y;
-                        }
-                        else if (exposedBot != -1)
-                        {
-                            closeExposed(exposedBot, exposedTop);
-                            exposedBot = -1;
-                            exposedTop = -1;
-                        }
-                    }
-
-                    if (exposedBot != -1)
-                    {
-                        closeExposed(exposedBot, exposedTop);
-                    }
-                };
 
                 // -X
                 if (lx == 0)
                 {
-                    emitFullBoundaryWall(minX, true, true);
+                    emitLODFullWall(col, span, pillarSpan, stride,
+                                    minX, true, true, minX, maxX, minZ, maxZ,
+                                    outVertices, outIndices);
                 }
                 else
                 {
-                    emitSideAgainstNeighbor(cellAt(lx - 1, lz), minX, true, true);
+                    emitLODSideAgainstNeighbor(col, span, pillarSpan, stride,
+                                               cellAt(lx - 1, lz), minX, true, true,
+                                               minX, maxX, minZ, maxZ,
+                                               outVertices, outIndices);
                 }
 
                 // +X
                 if (lx == GRID_SIZE - 1)
                 {
-                    emitFullBoundaryWall(maxX, true, false);
+                    emitLODFullWall(col, span, pillarSpan, stride,
+                                    maxX, true, false, minX, maxX, minZ, maxZ,
+                                    outVertices, outIndices);
                 }
                 else
                 {
-                    emitSideAgainstNeighbor(cellAt(lx + 1, lz), maxX, true, false);
+                    emitLODSideAgainstNeighbor(col, span, pillarSpan, stride,
+                                               cellAt(lx + 1, lz), maxX, true, false,
+                                               minX, maxX, minZ, maxZ,
+                                               outVertices, outIndices);
                 }
 
                 // -Z
                 if (lz == 0)
                 {
-                    emitFullBoundaryWall(minZ, false, true);
+                    emitLODFullWall(col, span, pillarSpan, stride,
+                                    minZ, false, true, minX, maxX, minZ, maxZ,
+                                    outVertices, outIndices);
                 }
                 else
                 {
-                    emitSideAgainstNeighbor(cellAt(lx, lz - 1), minZ, false, true);
+                    emitLODSideAgainstNeighbor(col, span, pillarSpan, stride,
+                                               cellAt(lx, lz - 1), minZ, false, true,
+                                               minX, maxX, minZ, maxZ,
+                                               outVertices, outIndices);
                 }
 
                 // +Z
                 if (lz == GRID_SIZE - 1)
                 {
-                    emitFullBoundaryWall(maxZ, false, false);
+                    emitLODFullWall(col, span, pillarSpan, stride,
+                                    maxZ, false, false, minX, maxX, minZ, maxZ,
+                                    outVertices, outIndices);
                 }
                 else
                 {
-                    emitSideAgainstNeighbor(cellAt(lx, lz + 1), maxZ, false, false);
+                    emitLODSideAgainstNeighbor(col, span, pillarSpan, stride,
+                                               cellAt(lx, lz + 1), maxZ, false, false,
+                                               minX, maxX, minZ, maxZ,
+                                               outVertices, outIndices);
                 }
             }
         }
@@ -512,39 +788,30 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
     const int covChunks = 1 << (level - 1); // LOD3: 4 chunks, LOD4: 8 chunks, LOD5: 16 chunks
     const int stride = 1 << (level - 1);    // LOD3: 4 blocks, LOD4: 8 blocks, LOD5: 16 blocks
     constexpr int GRID_SIZE = 16;           // 16x16 sample cells per tile
-    constexpr int kMaxWallDrop = 64;        // Max skirt drop height clamping
     const int tileWidthBlocks = covChunks * Chunk::SIZE;
 
     const int baseWorldX = req.tileX * tileWidthBlocks;
     const int baseWorldZ = req.tileZ * tileWidthBlocks;
 
-
-    // Fast analytical column sampler
     auto sampleAnalyticalColumn = [&](int wx, int wz) -> LODColumn
     {
         LODColumn col;
+        col.worldX = wx;
+        col.worldZ = wz;
         const TerrainColumnSample s = TerrainGenerator::sampleColumnAt(wx, wz);
+        col.dynamicFloorH = s.dynamicFloorH;
+        col.hasPillar = s.hasPillar;
 
-        // 1. Tier 1: Hell Floor
+        // 1. Tier 1: Hell Floor (pillars are part of floorH)
         col.spans.push_back({s.floorH, 0, s.hellSurface, false, true});
 
         // 2. Tier 2: Continent (Plateau Body Slab) + Hourglass stem pillars
-        if (s.contTop > 0 && s.contTop >= s.contBot)
-        {
-            // Analytical spans are emitted with their stored top Y directly
-            // (no extra stride), so detached stem runs must already carry
-            // their full height. buildVoxelLOD adds stride at emit time and
-            // passes false here.
-            const int finalContinentBot =
-                scanHourglassStemSpans(wx, wz, s.floorH, s.contBot, stride, true, s.pDepth, col);
-            col.spans.push_back({s.contTop, finalContinentBot, s.contSurface, true, true});
-        }
+        //    (+ Volcanic Mountain inward spikes)
+        appendContinentSpans(s, wx, wz, stride, true, col);
 
         return col;
     };
 
-    // Pre-sample the tile once (no per-query copies). Borders emit a full wall,
-    // so the neighbouring column is never read outside the tile.
     LODColumn grid[GRID_SIZE][GRID_SIZE];
     for (int gx = 0; gx < GRID_SIZE; ++gx)
     {
@@ -559,7 +826,6 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
         return grid[gx][gz];
     };
 
-    // Emit top caps, bottom caps, and connecting skirts with clamping
     for (int lx = 0; lx < GRID_SIZE; ++lx)
     {
         const float minX = static_cast<float>(baseWorldX + lx * stride);
@@ -574,153 +840,89 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
             if (col.spans.empty())
                 continue;
 
-            for (const auto &span : col.spans)
+            for (size_t spanIndex = 0; spanIndex < col.spans.size(); ++spanIndex)
             {
-                const float topY = static_cast<float>(span.topY);
+                const LODSpan &span = col.spans[spanIndex];
+                const bool pillarSpan = col.hasPillar && spanIndex == 0;
+                // span.topY is the highest solid block, so its top face is +1.
+                const float topY = static_cast<float>(span.topY + 1);
                 const float botY = static_cast<float>(span.bottomY);
 
-                // Force a complete wall on the real tile boundary.
-                //
-                // Do not use the synthetic neighbor on a tile edge.
-                // The adjacent tile may have a different LOD/stride, so
-                // neighbor span matching is not reliable there.
-                auto emitFullBoundaryWall =
-                    [&](float borderCoord, bool isXAxis, bool isBackFace)
-                {
-                    if (botY >= topY)
-                        return;
+                emitTopQuad(outVertices, outIndices, minX, maxX, minZ, maxZ,
+                            topY, span.surfaceType);
 
-                    BlockType sideType = lodSideBlockType(span.topY, span.surfaceType);
-
-                    if (isXAxis)
-                    {
-                        emitSideQuadX(
-                            outVertices,
-                            outIndices,
-                            borderCoord,
-                            botY,
-                            topY,
-                            minZ,
-                            maxZ,
-                            isBackFace,
-                            sideType);
-                    }
-                    else
-                    {
-                        emitSideQuadZ(
-                            outVertices,
-                            outIndices,
-                            borderCoord,
-                            minX,
-                            maxX,
-                            botY,
-                            topY,
-                            isBackFace,
-                            sideType);
-                    }
-                };
-
-                // Top Cap
-                emitTopQuad(outVertices, outIndices, minX, maxX, minZ, maxZ, topY, span.surfaceType);
-
-                // Bottom Cap (for floating continent tiers)
                 if (span.needsBottomCap)
                 {
-                    BlockType botType = (span.bottomY >= 270) ? BlockType::Stone : BlockType::Stone;
-                    emitBottomQuad(outVertices, outIndices, minX, maxX, minZ, maxZ, botY, botType);
+                    BlockType botType = BlockType::Stone;
+                    if (span.volcanic)
+                    {
+                        botType = VolcanicMountain::sampleSolidBlock(
+                            col.worldX, col.worldZ, span.bottomY);
+                        if (botType == BlockType::Air)
+                            botType = BlockType::Basalt;
+                    }
+                    emitBottomQuad(outVertices, outIndices, minX, maxX, minZ, maxZ,
+                                   botY, botType);
                 }
-
-                // Helper to emit watertight skirts against neighbor
-                auto emitSkirtsAgainstNeighbor = [&](const LODColumn &nCol, float borderCoord, bool isXAxis, bool isBackFace)
-                {
-                    // Match the neighbour span with the largest vertical overlap.
-                    // Picking the first span blindly breaks once a column also
-                    // carries hourglass stem segments (hell floor / stem / body
-                    // would all be treated as the same tier).
-                    const LODSpan *matchingSpan = nullptr;
-                    int bestOverlap = 0;
-                    for (const auto &nSpan : nCol.spans)
-                    {
-                        const int overlap = std::min(span.topY, nSpan.topY) -
-                                            std::max(span.bottomY, nSpan.bottomY);
-                        if (overlap > bestOverlap)
-                        {
-                            bestOverlap = overlap;
-                            matchingSpan = &nSpan;
-                        }
-                    }
-
-                    if (matchingSpan)
-                    {
-                        if (span.topY > matchingSpan->topY)
-                        {
-                            const int dropY = std::max(matchingSpan->topY, span.topY - kMaxWallDrop);
-                            BlockType sideType = lodSideBlockType(span.topY, span.surfaceType);
-                            if (isXAxis)
-                                emitSideQuadX(outVertices, outIndices, borderCoord, static_cast<float>(dropY), topY, minZ, maxZ, isBackFace, sideType);
-                            else
-                                emitSideQuadZ(outVertices, outIndices, borderCoord, minX, maxX, static_cast<float>(dropY), topY, isBackFace, sideType);
-                        }
-
-                        if (span.needsBottomCap && span.bottomY < matchingSpan->bottomY)
-                        {
-                            const int riseY = std::min(matchingSpan->bottomY, span.bottomY + kMaxWallDrop);
-                            BlockType sideType = (span.bottomY >= 270) ? BlockType::Stone : BlockType::Stone;
-                            if (isXAxis)
-                                emitSideQuadX(outVertices, outIndices, borderCoord, botY, static_cast<float>(riseY), minZ, maxZ, isBackFace, sideType);
-                            else
-                                emitSideQuadZ(outVertices, outIndices, borderCoord, minX, maxX, botY, static_cast<float>(riseY), isBackFace, sideType);
-                        }
-                    }
-                    else
-                    {
-                        const int dropY = std::max(span.bottomY, span.topY - kMaxWallDrop);
-                        BlockType sideType = (span.bottomY >= 270) ? BlockType::Stone : BlockType::Stone;
-                        if (isXAxis)
-                            emitSideQuadX(outVertices, outIndices, borderCoord, static_cast<float>(dropY), topY, minZ, maxZ, isBackFace, sideType);
-                        else
-                            emitSideQuadZ(outVertices, outIndices, borderCoord, minX, maxX, static_cast<float>(dropY), topY, isBackFace, sideType);
-                    }
-                };
 
                 // -X
                 if (lx == 0)
                 {
-                    emitFullBoundaryWall(minX, true, true);
+                    emitLODFullWall(col, span, pillarSpan, stride,
+                                    minX, true, true, minX, maxX, minZ, maxZ,
+                                    outVertices, outIndices);
                 }
                 else
                 {
-                    emitSkirtsAgainstNeighbor(cellAt(lx - 1, lz), minX, true, true);
+                    emitLODSideAgainstNeighbor(col, span, pillarSpan, stride,
+                                               cellAt(lx - 1, lz), minX, true, true,
+                                               minX, maxX, minZ, maxZ,
+                                               outVertices, outIndices);
                 }
 
                 // +X
                 if (lx == GRID_SIZE - 1)
                 {
-                    emitFullBoundaryWall(maxX, true, false);
+                    emitLODFullWall(col, span, pillarSpan, stride,
+                                    maxX, true, false, minX, maxX, minZ, maxZ,
+                                    outVertices, outIndices);
                 }
                 else
                 {
-                    emitSkirtsAgainstNeighbor(cellAt(lx + 1, lz), maxX, true, false);
+                    emitLODSideAgainstNeighbor(col, span, pillarSpan, stride,
+                                               cellAt(lx + 1, lz), maxX, true, false,
+                                               minX, maxX, minZ, maxZ,
+                                               outVertices, outIndices);
                 }
 
                 // -Z
                 if (lz == 0)
                 {
-                    emitFullBoundaryWall(minZ, false, true);
+                    emitLODFullWall(col, span, pillarSpan, stride,
+                                    minZ, false, true, minX, maxX, minZ, maxZ,
+                                    outVertices, outIndices);
                 }
                 else
                 {
-                    emitSkirtsAgainstNeighbor(cellAt(lx, lz - 1), minZ, false, true);
+                    emitLODSideAgainstNeighbor(col, span, pillarSpan, stride,
+                                               cellAt(lx, lz - 1), minZ, false, true,
+                                               minX, maxX, minZ, maxZ,
+                                               outVertices, outIndices);
                 }
 
                 // +Z
                 if (lz == GRID_SIZE - 1)
                 {
-                    emitFullBoundaryWall(maxZ, false, false);
+                    emitLODFullWall(col, span, pillarSpan, stride,
+                                    maxZ, false, false, minX, maxX, minZ, maxZ,
+                                    outVertices, outIndices);
                 }
                 else
                 {
-                    emitSkirtsAgainstNeighbor(cellAt(lx, lz + 1), maxZ, false, false);
+                    emitLODSideAgainstNeighbor(col, span, pillarSpan, stride,
+                                               cellAt(lx, lz + 1), maxZ, false, false,
+                                               minX, maxX, minZ, maxZ,
+                                               outVertices, outIndices);
                 }
             }
         }

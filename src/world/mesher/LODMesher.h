@@ -11,11 +11,16 @@ struct LODSpan {
     BlockType surfaceType;
     bool needsBottomCap;
     bool needsSkirt;
+    bool volcanic = false; // use per-Y Volcanic Mountain hell-rock materials
 };
 
 // Column representing all vertical spans at a given XZ sample point
 struct LODColumn {
     std::vector<LODSpan> spans;
+    int worldX = 0;
+    int worldZ = 0;
+    int dynamicFloorH = 0;
+    bool hasPillar = false;
 };
 
 class LODMesher {

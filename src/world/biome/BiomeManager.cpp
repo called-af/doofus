@@ -2,11 +2,16 @@
 
 #include "../../core/Setting.h"
 #include "desert/DesertBiome.h"
+#include "desert/DesertSpikeBiome.h"
 #include "mountain/MountainBiome.h"
+#include "mountain/VolcanicMountainBiome.h"
 #include "plain/PlainBiome.h"
 #include "cliff/CliffBiome.h"
 #include "hell/HellBiome.h"
 #include "../terrain/HellTerrain.h"
+#include "../terrain/ContinentTerrain.h"
+#include "../terrain/VolcanicMountain.h"
+#include "../terrain/DesertSpike.h"
 #include "../noise/FBMNoise.h"
 
 #include <cmath>
@@ -15,7 +20,9 @@
 // ── Singleton biome instances ─────────────────────────────────────────────
 static PlainBiome    plain;
 static DesertBiome   desert;
+static DesertSpikeBiome desertSpike;
 static MountainBiome mountainRock;
+static VolcanicMountainBiome volcanicMountain;
 static CliffBiome    cliff;
 
 // ── Dominant getBiome (untuk info debug, overlay, dsb) ─────────────────────
@@ -53,6 +60,12 @@ Biome* BiomeManager::getBiome(const TerrainSample &terrain, const ClimateSample 
         if (canyonRatio > 0.12f)
             return HellTerrain::getBiome(worldX, worldZ);
     }
+    if (ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain) > 0 &&
+        VolcanicMountain::getMask(worldX, worldZ) > 0.0f)
+        return &volcanicMountain;
+    if (ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain) > 0 &&
+        DesertSpike::getMask(worldX, worldZ) > 0.0f)
+        return &desertSpike;
     return getBiome(terrain, climate);
 }
 

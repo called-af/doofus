@@ -1,5 +1,7 @@
 #version 460 core
 
+#include "lighting/shadows.glsl"
+
 layout(early_fragment_tests) in;
 
 in vec2  TexCoord;
@@ -24,6 +26,12 @@ uniform vec3  uLightColor;
 uniform vec3  uAmbientColor;
 uniform int   uIsLOD;
 uniform float uTime;
+
+// Directional shadow map (terrain / placed blocks cast and receive shadows).
+uniform sampler2D uShadowMap;
+uniform mat4  uLightSpaceMatrix;
+uniform int   uShadowEnabled;
+uniform float uShadowStrength;
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Point Lights — up to 8 omni lights with realistic attenuation
@@ -68,14 +76,22 @@ void main()
 
     float ndotl = max(dot(geomNormal, uLightDir), 0.0);
 
+    // ─── Directional Shadow Map ──────────────────────────────────────────
+    float shadowFactor = 1.0;
+    if (uIsLOD == 0 && uShadowEnabled == 1 && ndotl > 0.0) {
+        float shadow = sampleDirectionalShadow(
+            uShadowMap, uLightSpaceMatrix, FragPos, geomNormal, uLightDir);
+        shadowFactor = 1.0 - shadow * uShadowStrength;
+    }
+
     // ─── Diffuse (Lambert) ────────────────────────────────────────────────
-    vec3 direct = uLightColor * ndotl;
+    vec3 direct = uLightColor * ndotl * shadowFactor;
 
     // ─── Phong Specular ─────────────────────────────────────────────────
     vec3 specular = vec3(0.0);
     if (uIsLOD == 0 && ndotl > 0.0) {
         vec3 viewDir = normalize(cameraPos - FragPos);
-        specular = calcSpecular(geomNormal, uLightDir, viewDir, uLightColor);
+        specular = calcSpecular(geomNormal, uLightDir, viewDir, uLightColor) * shadowFactor;
     }
 
     // ─── Combined lighting ────────────────────────────────────────────────

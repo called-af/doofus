@@ -1,5 +1,7 @@
 #version 460 core
 
+#include "lighting/shadows.glsl"
+
 in vec2 TexCoord;
 in vec3 FragPos;
 
@@ -15,6 +17,11 @@ uniform float fogEnd;
 uniform vec3  uLightDir;
 uniform vec3  uLightColor;
 uniform vec3  uAmbientColor;
+
+uniform sampler2D uShadowMap;
+uniform mat4  uLightSpaceMatrix;
+uniform int   uShadowEnabled;
+uniform float uShadowStrength;
 
 // ─── Point Lights ─────────────────────────────────────────────────────────
 struct PointLight {
@@ -43,7 +50,14 @@ void main()
 
     float ndotl = max(dot(geomNormal, uLightDir), 0.0);
 
-    vec3 direct = uLightColor * ndotl;
+    float shadowFactor = 1.0;
+    if (uShadowEnabled == 1 && ndotl > 0.0) {
+        float shadow = sampleDirectionalShadow(
+            uShadowMap, uLightSpaceMatrix, FragPos, geomNormal, uLightDir);
+        shadowFactor = 1.0 - shadow * uShadowStrength;
+    }
+
+    vec3 direct = uLightColor * ndotl * shadowFactor;
     vec3 light  = uAmbientColor + direct;
 
     // ─── Point Lights ─────────────────────────────────────────────────────

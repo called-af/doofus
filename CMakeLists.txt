@@ -61,6 +61,7 @@ add_executable(doofus
     src/renderer/opengl/TextureArray.cpp
     src/renderer/opengl/Texture.cpp
     src/renderer/Sky.cpp
+    src/renderer/ShadowMap.cpp
     src/renderer/Frustum.cpp
     src/renderer/OcclusionCulling.cpp
 
@@ -86,13 +87,17 @@ add_executable(doofus
     src/world/biome/BiomeManager.cpp
     src/world/biome/plain/PlainBiome.cpp
     src/world/biome/desert/DesertBiome.cpp
+    src/world/biome/desert/DesertSpikeBiome.cpp
     src/world/biome/mountain/MountainBiome.cpp
     src/world/biome/mountain/MountainGrassBiome.cpp
+    src/world/biome/mountain/VolcanicMountainBiome.cpp
     src/world/biome/cliff/CliffBiome.cpp
     src/world/biome/hell/HellBiome.cpp
     src/world/terrain/TerrainSampler.cpp
     src/world/terrain/HellTerrain.cpp
     src/world/terrain/ContinentTerrain.cpp
+    src/world/terrain/VolcanicMountain.cpp
+    src/world/terrain/DesertSpike.cpp
     src/world/climate/ClimateSampler.cpp
 
     # glad

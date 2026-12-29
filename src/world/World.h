@@ -13,8 +13,8 @@
 #include <algorithm>
 #include <shared_mutex>
 #include <unordered_map>
-#include <unordered_set>
 
+class ShadowMap;
 class World {
 public:
     World();
@@ -32,6 +32,10 @@ public:
     // Draw all LOD tiles — called after draw() in Scene, with uIsLOD=1
     void drawLOD(const glm::vec3& cameraPos, const Frustum& frustum,
                  const glm::mat4& viewProjection, GLuint shaderID);
+
+    // Draw nearby full-detail chunks into the directional shadow map.
+    void drawShadowMap(ShadowMap& shadowMap, const glm::vec3& focus,
+                       float radius, float timeSeconds);
 
     //  Block operations 
     bool isSolid(int x, int y, int z);

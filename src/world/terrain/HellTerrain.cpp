@@ -42,10 +42,15 @@ struct PillarColumnSample
 {
     float mask = 0.0f;      // 0 = outside Pillar Stone biome, 0..1 = biome intensity
     int extraHeight = 0;    // blocks added above the normal hell floor
-    bool crack = false;     // basalt crack column, recessed inward + lowered
-    int crackOrder = 0;     // 1 = primary, 2 = secondary, 3 = tertiary
-    bool crackCore = false; // deep vein core inside the crack groove
-    bool basalt = false;    // exposed pillar surface uses basalt
+    bool crack = false;     // basalt crack, recessed 1 block on top and sides
+    bool grassTop = false;  // summit column capped with Grass + Dirt
+    bool spike = false;     // column belongs to a jagged base spike (hell rock)
+    int spikeBottomOffset = 1; // lowest spike block above the local hell floor
+    int pillarIndex = -1;   // selected pillar index for side-vein sampling
+    float pillarCenterX = 0.0f;
+    float pillarCenterZ = 0.0f;
+    float pillarEffectiveRadius = 0.0f;
+    float pillarRadialDist = 0.0f;
 };
 
 struct PillarDef
@@ -54,6 +59,20 @@ struct PillarDef
     float z = 0.0f;
     float radius = 0.0f;
 };
+
+struct PillarSpikeDef
+{
+    float baseX = 0.0f;
+    float baseZ = 0.0f;
+    float dirX = 1.0f;
+    float dirZ = 0.0f;
+    float lean = 0.0f;
+    float height = 0.0f;
+    float baseRadius = 0.0f;
+    float boundRadius = 0.0f;
+};
+
+constexpr int kMaxPillarSpikesPerPillar = 16;
 
 struct PillarLayout
 {
@@ -124,38 +143,80 @@ inline float hashHellFloat3D(int x, int y, int z, uint32_t seed)
            static_cast<float>(0x01000000u);
 }
 
-inline float hellPillar3DNoise(float x, float y, float z, uint32_t seed)
+// Cellular F1/F2 distances with the X lattice wrapping at periodU. Used to
+// draw seamless branching veins around the cylindrical pillar wall.
+static void periodicCellular2D(
+    float u, float v, int periodU, uint32_t seed, float &outF1, float &outF2)
 {
-    const int ix = static_cast<int>(std::floor(x));
-    const int iy = static_cast<int>(std::floor(y));
-    const int iz = static_cast<int>(std::floor(z));
-    const float fx = x - static_cast<float>(ix);
-    const float fy = y - static_cast<float>(iy);
-    const float fz = z - static_cast<float>(iz);
-    auto fade = [](float t)
+    const int ix = static_cast<int>(std::floor(u));
+    const int iv = static_cast<int>(std::floor(v));
+    float f1 = 1.0e9f;
+    float f2 = 1.0e9f;
+    for (int dz = -1; dz <= 1; ++dz)
     {
-        return t * t * (3.0f - 2.0f * t);
-    };
-    const float ux = fade(fx);
-    const float uy = fade(fy);
-    const float uz = fade(fz);
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const int cx = ix + dx;
+            const int cz = iv + dz;
+            int wx = cx % periodU;
+            if (wx < 0)
+                wx += periodU;
+            const float fx = static_cast<float>(cx) + 0.15f +
+                0.70f * hashHellFloat(wx, cz, seed);
+            const float fz = static_cast<float>(cz) + 0.15f +
+                0.70f * hashHellFloat(wx, cz, seed + 7919u);
+            const float ddx = fx - u;
+            const float ddz = fz - v;
+            const float d = std::sqrt(ddx * ddx + ddz * ddz);
+            if (d < f1)
+            {
+                f2 = f1;
+                f1 = d;
+            }
+            else if (d < f2)
+            {
+                f2 = d;
+            }
+        }
+    }
+    outF1 = f1;
+    outF2 = f2;
+}
 
-    auto sample = [&](int dx, int dy, int dz)
-    {
-        return hashHellFloat3D(ix + dx, iy + dy, iz + dz, seed);
-    };
-    auto mix = [](float a, float b, float t)
-    {
-        return a + (b - a) * t;
-    };
+// Branching basalt vein on the cylindrical wall: periodic Voronoi cell
+// boundaries in (angle, y), domain-warped so veins travel sideways and split.
+static bool isPillarSideVein(
+    const PillarColumnSample &pillar, float worldX, float worldZ, int y)
+{
+    if (pillar.pillarIndex < 0)
+        return false;
+    const float dx = worldX - pillar.pillarCenterX;
+    const float dz = worldZ - pillar.pillarCenterZ;
+    if (dx * dx + dz * dz <= 1.0e-6f)
+        return false;
 
-    const float x00 = mix(sample(0, 0, 0), sample(1, 0, 0), ux);
-    const float x10 = mix(sample(0, 1, 0), sample(1, 1, 0), ux);
-    const float x01 = mix(sample(0, 0, 1), sample(1, 0, 1), ux);
-    const float x11 = mix(sample(0, 1, 1), sample(1, 1, 1), ux);
-    const float y0 = mix(x00, x10, uy);
-    const float y1 = mix(x01, x11, uy);
-    return mix(y0, y1, uz);
+    const float angle = std::atan2(dz, dx);
+    const float cellsAround = static_cast<float>(Setting::hellPillarSideVeinCellsAround);
+    const float u = ((angle + 3.1415926535f) / 6.28318530718f) * cellsAround;
+    const float v = static_cast<float>(y) / Setting::hellPillarSideVeinCellHeight +
+        static_cast<float>(pillar.pillarIndex) * 17.3f;
+    const float ph = static_cast<float>(pillar.pillarIndex) * 1.618f;
+
+    const float wu = u +
+        0.55f * std::sin(v * 0.53f + angle * 2.0f + ph) +
+        0.25f * std::sin(v * 1.37f - angle * 3.0f + ph * 1.7f);
+    const float wv = v +
+        0.60f * std::sin(angle * 3.0f + ph * 1.3f) +
+        0.30f * std::sin(angle * 5.0f - v * 0.41f + ph);
+
+    float f1 = 0.0f;
+    float f2 = 0.0f;
+    periodicCellular2D(
+        wu, wv, Setting::hellPillarSideVeinCellsAround,
+        static_cast<uint32_t>(Setting::seed) + 5601u +
+            static_cast<uint32_t>(pillar.pillarIndex) * 97u,
+        f1, f2);
+    return (f2 - f1) <= Setting::hellPillarSideVeinWidth;
 }
 
 inline float smooth01(float value)
@@ -943,8 +1004,51 @@ static PillarCrackNetwork buildPillarCrackNetwork(
 struct PillarCrackHit
 {
     int order = 0;
-    float ratio = 1.0f; // distance / halfWidth, <= 1 means inside the crack
 };
+
+// True when the crack segment crosses the unit cell centered at (cx, cz).
+// Used in addition to the distance width so thin cracks never break into
+// dotted gaps when they run diagonally across the voxel grid.
+static bool crackSegmentHitsCell(
+    float ax, float az, float bx, float bz, float cx, float cz)
+{
+    const float minX = cx - 0.5f;
+    const float maxX = cx + 0.5f;
+    const float minZ = cz - 0.5f;
+    const float maxZ = cz + 0.5f;
+    const float segX = bx - ax;
+    const float segZ = bz - az;
+    float t0 = 0.0f;
+    float t1 = 1.0f;
+
+    auto clipAxis = [&](float p, float q) -> bool
+    {
+        if (std::fabs(p) <= 1.0e-9f)
+            return q >= 0.0f;
+        const float r = q / p;
+        if (p < 0.0f)
+        {
+            if (r > t1)
+                return false;
+            if (r > t0)
+                t0 = r;
+        }
+        else
+        {
+            if (r < t0)
+                return false;
+            if (r < t1)
+                t1 = r;
+        }
+        return true;
+    };
+
+    return clipAxis(-segX, ax - minX) &&
+           clipAxis(segX, maxX - ax) &&
+           clipAxis(-segZ, az - minZ) &&
+           clipAxis(segZ, maxZ - az) &&
+           t0 <= t1;
+}
 
 // Warp world-space query coordinates with fractal noise so straight Voronoi
 // edges become jagged fracture lines. The warp is continuous, so junctions
@@ -976,22 +1080,166 @@ static PillarCrackHit evaluatePillarCrack(
     const float wz = dz + warpZ;
 
     PillarCrackHit hit;
-    float bestRatioSq = 1.0f;
+    float bestRatioSq = 1.0e9f;
     for (const CrackSegment &segment : network.segments)
     {
         const float distSq = distancePointSegmentSq(
             wx, wz, segment.ax, segment.az, segment.bx, segment.bz);
         const float invWidth = 1.0f / std::max(0.01f, segment.halfWidth);
         const float ratioSq = distSq * invWidth * invWidth;
-        if (ratioSq <= bestRatioSq)
+        const bool onSegment = ratioSq <= 1.0f ||
+            crackSegmentHitsCell(
+                segment.ax, segment.az, segment.bx, segment.bz, wx, wz);
+        if (onSegment && ratioSq < bestRatioSq)
         {
             bestRatioSq = ratioSq;
             hit.order = segment.order;
         }
     }
-    if (hit.order > 0)
-        hit.ratio = std::sqrt(bestRatioSq);
     return hit;
+}
+
+static float estimatePillarSummitExtra(
+    const PillarDef &pillar, int j, int cellX, int cellZ,
+    uint32_t seedBase, float clusterHeightBias)
+{
+    auto pillarRand = [&](uint32_t baseSalt)
+    {
+        return hashHellFloat(cellX + j * 131, cellZ - j * 57, seedBase + baseSalt);
+    };
+    const float heightRank = std::pow(
+        std::clamp(pillarRand(5350), 0.0f, 1.0f), 1.15f);
+    const float ledgeLevels = Setting::hellPillarLedgeMinLevels +
+        (Setting::hellPillarLedgeMaxLevels - Setting::hellPillarLedgeMinLevels) *
+            pillarRand(5370);
+    const float ledgeStep = Setting::hellPillarLedgeMinStep +
+        (Setting::hellPillarLedgeMaxStep - Setting::hellPillarLedgeMinStep) *
+            pillarRand(5371);
+    const float towerFloor =
+        static_cast<float>(Setting::hellPillarMinHeight) + ledgeLevels * ledgeStep;
+    const float towerCeil =
+        std::max(towerFloor, static_cast<float>(Setting::hellPillarMaxHeight));
+    const float scaledHeight =
+        (towerFloor + (towerCeil - towerFloor) * heightRank) * clusterHeightBias;
+    const float broad = FBMNoise::generate(
+        pillar.x - 67.0f + pillar.x * 0.53f,
+        pillar.z + 91.0f - pillar.z * 0.47f,
+        2, 0.5f, 0.022f, Setting::seed + 5192 + j * 13) * 0.5f + 0.5f;
+    const float topNoise = FBMNoise::generate(
+        pillar.x + 13.0f, pillar.z - 7.0f, 3, 0.55f, 0.065f,
+        Setting::seed + 5190 + j * 17);
+    const float topRidge = RidgeNoise::generate(
+        pillar.x - 9.0f, pillar.z + 5.0f, 2, 0.5f, 0.04f,
+        Setting::seed + 5191 + j * 19);
+    const float topDetail =
+        (topNoise * Setting::hellPillarTopRoughness +
+         (topRidge - 0.35f) * Setting::hellPillarTopRoughness);
+    return scaledHeight * (0.88f + 0.22f * broad) + topDetail;
+}
+
+// Intersect a vertical voxel column with one slanted, tapering rock spike.
+// The spike is a right circular cone whose base circle (radius R) sits on the
+// hell floor at (baseX, baseZ) and whose axis leans along (dirX, dirZ) by
+// `lean` blocks horizontally per block of height.  A vertical line can cut
+// the cone in a floating interval, which gives the overhanging, needle-like
+// silhouette seen in the reference instead of a plain vertical pyramid.
+static bool samplePillarSpikeColumn(const PillarSpikeDef &spike,
+                                    float worldX, float worldZ,
+                                    int &outTopOffset, int &outBottomOffset)
+{
+    const float qx = worldX - spike.baseX;
+    const float qz = worldZ - spike.baseZ;
+    const float d2 = qx * qx + qz * qz;
+    if (d2 > spike.boundRadius * spike.boundRadius)
+        return false;
+
+    const float H = spike.height;
+    const float R = spike.baseRadius;
+    const float lam = spike.lean;
+    if (H <= 0.5f || R <= 0.05f)
+        return false;
+
+    const float s = qx * spike.dirX + qz * spike.dirZ;
+    const float w2 = std::max(0.0f, d2 - s * s);
+    const float k = R / H;
+
+    // sqrt((s - lam*t)^2 + w^2) <= R - k*t  for t in [0, H].
+    // Squaring is equivalent here because R - k*t >= 0 on [0, H].
+    const float A = lam * lam - k * k;
+    const float B = 2.0f * (R * k - s * lam);
+    const float C = s * s + w2 - R * R;
+
+    float tMin = 0.0f;
+    float tMax = 0.0f;
+    bool any = false;
+    auto addInterval = [&](float lo, float hi)
+    {
+        lo = std::max(lo, 0.0f);
+        hi = std::min(hi, H);
+        if (lo > hi + 1.0e-4f)
+            return;
+        if (!any)
+        {
+            tMin = lo;
+            tMax = hi;
+            any = true;
+        }
+        else
+        {
+            tMin = std::min(tMin, lo);
+            tMax = std::max(tMax, hi);
+        }
+    };
+
+    if (std::fabs(A) < 1.0e-6f)
+    {
+        if (std::fabs(B) < 1.0e-6f)
+        {
+            if (C <= 1.0e-4f)
+                addInterval(0.0f, H);
+        }
+        else
+        {
+            const float root = -C / B;
+            if (B > 0.0f)
+                addInterval(-1.0e9f, root);
+            else
+                addInterval(root, 1.0e9f);
+        }
+    }
+    else
+    {
+        float disc = B * B - 4.0f * A * C;
+        if (disc >= -1.0e-5f)
+        {
+            disc = std::max(0.0f, disc);
+            const float rootDisc = std::sqrt(disc);
+            float r1 = (-B - rootDisc) / (2.0f * A);
+            float r2 = (-B + rootDisc) / (2.0f * A);
+            if (r1 > r2)
+                std::swap(r1, r2);
+            if (A > 0.0f)
+                addInterval(r1, r2);
+            else
+            {
+                addInterval(-1.0e9f, r1);
+                addInterval(r2, 1.0e9f);
+            }
+        }
+    }
+
+    if (!any)
+        return false;
+
+    // Block row k (above the local floor) spans roughly t in [k-1, k].
+    const int bottomOffset = std::max(1, static_cast<int>(std::ceil(tMin)));
+    const int topOffset = static_cast<int>(std::floor(tMax + 1.0e-3f));
+    if (topOffset < bottomOffset || topOffset <= 0)
+        return false;
+
+    outTopOffset = topOffset;
+    outBottomOffset = bottomOffset;
+    return true;
 }
 
 PillarColumnSample samplePillarColumn(float worldX, float worldZ)
@@ -1015,15 +1263,26 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
     static thread_local PillarLayout cachedLayout{};
     static thread_local bool hasCachedLayout = false;
     static thread_local PillarCrackNetwork crackNetworks[16];
+    static thread_local float pillarSummitExtras[16] = {};
+    static thread_local PillarSpikeDef pillarSpikes[16][kMaxPillarSpikesPerPillar];
+    static thread_local int pillarSpikeCounts[16] = {};
+    static thread_local float pillarSpikeReach[16] = {};
+    bool layoutChanged = false;
     if (!hasCachedLayout || cachedLayout.cellX != cellX ||
         cachedLayout.cellZ != cellZ || cachedLayout.seed != seedBase)
     {
         cachedLayout = buildPillarLayout(cellX, cellZ, seedBase);
         hasCachedLayout = true;
+        layoutChanged = true;
         for (PillarCrackNetwork &network : crackNetworks)
         {
             network.built = false;
             network.segments.clear();
+        }
+        for (int j = 0; j < 16; ++j)
+        {
+            pillarSpikeCounts[j] = 0;
+            pillarSpikeReach[j] = 0.0f;
         }
     }
     const PillarLayout &layout = cachedLayout;
@@ -1042,12 +1301,86 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
     const float clusterHeightBias =
         0.95f + 0.10f * hashHellFloat(cellX, cellZ, seedBase + 5306);
 
+    if (layoutChanged)
+    {
+        for (int j = 0; j < layout.pillarCount; ++j)
+        {
+            pillarSummitExtras[j] = estimatePillarSummitExtra(
+                layout.pillars[j], j, cellX, cellZ, seedBase, clusterHeightBias);
+        }
+
+        // Precompute the outward-leaning rock thorns clustered around every
+        // pillar foot.  Built once per cell, then only cheap circle rejects
+        // and a quadratic cone intersection run per nearby column.
+        const int spikeCount = std::clamp(
+            Setting::hellPillarSpikeCount, 0, kMaxPillarSpikesPerPillar);
+        auto spikeRand = [&](int j, int k, uint32_t salt)
+        {
+            return hashHellFloat(cellX + j * 131 + k * 37,
+                                 cellZ - j * 57 + k * 53,
+                                 seedBase + salt);
+        };
+        const float twoPi = 6.28318530718f;
+        for (int j = 0; j < layout.pillarCount; ++j)
+        {
+            pillarSpikeCounts[j] = spikeCount;
+            pillarSpikeReach[j] = 0.0f;
+            if (spikeCount <= 0)
+                continue;
+
+            const PillarDef &def = layout.pillars[j];
+            const float angleOffset = pillarRand(5601u, j) * twoPi;
+            const float sector = twoPi / static_cast<float>(spikeCount);
+            for (int k = 0; k < spikeCount; ++k)
+            {
+                PillarSpikeDef &spike = pillarSpikes[j][k];
+                const float angle = angleOffset +
+                    (static_cast<float>(k) + 0.12f +
+                     0.76f * spikeRand(j, k, 5600u)) * sector;
+                const float anchorDist = def.radius *
+                    (Setting::hellPillarSpikeAnchorMin +
+                     (Setting::hellPillarSpikeAnchorMax -
+                      Setting::hellPillarSpikeAnchorMin) *
+                         spikeRand(j, k, 5602u));
+                spike.baseX = def.x + std::cos(angle) * anchorDist;
+                spike.baseZ = def.z + std::sin(angle) * anchorDist;
+
+                const float leanAngle = angle +
+                    (spikeRand(j, k, 5604u) - 0.5f) * 0.85f;
+                spike.dirX = std::cos(leanAngle);
+                spike.dirZ = std::sin(leanAngle);
+                spike.lean = Setting::hellPillarSpikeMinLean +
+                    (Setting::hellPillarSpikeMaxLean -
+                     Setting::hellPillarSpikeMinLean) *
+                        spikeRand(j, k, 5605u);
+
+                const float heightMix = std::pow(
+                    std::clamp(spikeRand(j, k, 5606u), 0.0f, 1.0f),
+                    Setting::hellPillarSpikeHeightBias);
+                spike.height = Setting::hellPillarSpikeMinHeight +
+                    (Setting::hellPillarSpikeMaxHeight -
+                     Setting::hellPillarSpikeMinHeight) * heightMix;
+                spike.baseRadius = Setting::hellPillarSpikeMinBaseRadius +
+                    (Setting::hellPillarSpikeMaxBaseRadius -
+                     Setting::hellPillarSpikeMinBaseRadius) *
+                        spikeRand(j, k, 5608u);
+                spike.boundRadius = std::max(
+                    spike.baseRadius, spike.lean * spike.height) + 1.0f;
+                pillarSpikeReach[j] = std::max(
+                    pillarSpikeReach[j], anchorDist + spike.boundRadius);
+            }
+        }
+    }
+
     float bestInside = 0.0f;
     int bestExtra = 0;
     bool bestCrack = false;
-    int bestCrackOrder = 0;
-    bool bestCrackCore = false;
-    bool bestBasalt = false;
+    bool bestGrassTop = false;
+    int bestPillarIndex = -1;
+    float bestCenterX = 0.0f;
+    float bestCenterZ = 0.0f;
+    float bestEffectiveRadius = 0.0f;
+    float bestRadialDist = 0.0f;
 
     // Only actual pillar columns belong to the biome now. Non-tower columns
     // return mask 0, so no circular biome halo / outcrop ring is left around
@@ -1094,16 +1427,11 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
         const PillarCrackHit crackHit = evaluatePillarCrack(
             crackNetwork, worldX, worldZ, dx, dz);
         const bool onCrack = crackHit.order > 0;
-        const bool crackCore = onCrack &&
-            crackHit.ratio <= Setting::hellPillarCrackCoreFraction;
 
-        // Cut a real groove into the pillar face. Primary cracks recess the
-        // deepest/widest, secondary and tertiary progressively shallower so
-        // the hierarchy reads as branching fracture veins on the walls.
-        const float orderGrooveScale = crackHit.order <= 1 ? 1.0f
-            : (crackHit.order == 2 ? 0.75f : 0.50f);
+        // Cut a real 1-block groove into the pillar face (both the side wall
+        // via footprint radius and the top via height below).
         const float groove = onCrack
-            ? std::max(0.0f, Setting::hellPillarCrackDepth * orderGrooveScale)
+            ? std::max(0.0f, Setting::hellPillarCrackDepth)
             : 0.0f;
         const float inside = effectiveTowerRadius - groove - dist;
         if (inside <= bestInside)
@@ -1172,17 +1500,9 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
         const float rawHeight =
             (scaledHeight * dome * broadMod + topDetail) * cliff - ledgeDrop * cliff;
 
-        const float patchNoise = FBMNoise::generate(
-            worldX + px * 0.37f + 23.0f,
-            worldZ - pz * 0.29f - 51.0f,
-            3, 0.55f, 0.055f, Setting::seed + 5450 + j * 23);
-        const bool basaltSurface = onCrack ||
-            patchNoise > Setting::hellPillarBasaltPatchThreshold;
-
         int pillarHeight = static_cast<int>(std::floor(rawHeight));
         const int crackDepth = std::max(
-            1, static_cast<int>(std::round(
-                   Setting::hellPillarCrackDepth * orderGrooveScale)));
+            1, static_cast<int>(std::round(Setting::hellPillarCrackDepth)));
         if (cliff >= 0.999f)
         {
             const int minFull = Setting::hellPillarMinHeight;
@@ -1200,17 +1520,67 @@ PillarColumnSample samplePillarColumn(float worldX, float worldZ)
         bestInside = inside;
         bestExtra = std::max(0, pillarHeight);
         bestCrack = onCrack && bestExtra > 0;
-        bestCrackOrder = bestCrack ? crackHit.order : 0;
-        bestCrackCore = bestCrack && crackCore;
-        bestBasalt = basaltSurface && bestExtra > 0;
+        bestGrassTop = !onCrack && bestExtra > 0 &&
+            static_cast<float>(bestExtra) >=
+                pillarSummitExtras[j] - Setting::hellPillarGrassTopDepth;
+        bestPillarIndex = j;
+        bestCenterX = px;
+        bestCenterZ = pz;
+        bestEffectiveRadius = effectiveTowerRadius;
+        bestRadialDist = dist;
+    }
+
+    bool bestIsSpike = false;
+    int bestSpikeBottom = 1;
+    if (bestExtra <= 0)
+    {
+        int bestSpikeTop = 0;
+        for (int j = 0; j < layout.pillarCount; ++j)
+        {
+            const float reach = pillarSpikeReach[j];
+            if (reach <= 0.0f)
+                continue;
+            const float dx = worldX - layout.pillars[j].x;
+            const float dz = worldZ - layout.pillars[j].z;
+            if (dx * dx + dz * dz > reach * reach)
+                continue;
+
+            const int count = pillarSpikeCounts[j];
+            for (int k = 0; k < count; ++k)
+            {
+                int topOffset = 0;
+                int bottomOffset = 0;
+                if (!samplePillarSpikeColumn(pillarSpikes[j][k], worldX, worldZ,
+                                             topOffset, bottomOffset))
+                    continue;
+                if (topOffset <= bestSpikeTop)
+                    continue;
+
+                bestSpikeTop = topOffset;
+                bestSpikeBottom = bottomOffset;
+                bestIsSpike = true;
+                bestPillarIndex = j;
+                bestCenterX = layout.pillars[j].x;
+                bestCenterZ = layout.pillars[j].z;
+                bestEffectiveRadius = layout.pillars[j].radius;
+                bestRadialDist = std::sqrt(dx * dx + dz * dz);
+            }
+        }
+        if (bestIsSpike)
+            bestExtra = bestSpikeTop;
     }
 
     out.mask = bestExtra > 0 ? 1.0f : 0.0f;
     out.extraHeight = std::max(0, bestExtra);
-    out.crack = bestCrack;
-    out.crackOrder = bestCrackOrder;
-    out.crackCore = bestCrackCore;
-    out.basalt = bestBasalt;
+    out.crack = bestExtra > 0 && !bestIsSpike && bestCrack;
+    out.grassTop = bestExtra > 0 && !bestIsSpike && bestGrassTop;
+    out.spike = bestExtra > 0 && bestIsSpike;
+    out.spikeBottomOffset = bestIsSpike ? std::max(1, bestSpikeBottom) : 1;
+    out.pillarIndex = bestPillarIndex;
+    out.pillarCenterX = bestCenterX;
+    out.pillarCenterZ = bestCenterZ;
+    out.pillarEffectiveRadius = bestEffectiveRadius;
+    out.pillarRadialDist = bestRadialDist;
     cached = out;
     return cached;
 }
@@ -1396,6 +1766,11 @@ static int sampleBaseHellFloorHeight(int worldX, int worldZ)
     return baseFloorY;
 }
 
+int HellTerrain::sampleBaseFloorHeight(int worldX, int worldZ)
+{
+    return sampleBaseHellFloorHeight(worldX, worldZ);
+}
+
 int HellTerrain::sampleFloorHeight(int worldX, int worldZ)
 {
     // Floor height keeps following the underlying hell biome. Pillar Stone
@@ -1408,6 +1783,102 @@ int HellTerrain::sampleFloorHeight(int worldX, int worldZ)
         baseFloorY = std::min(Chunk::HEIGHT - 2, baseFloorY + pillar.extraHeight);
     }
     return baseFloorY;
+}
+
+static BlockType spikeRockMaterial(int worldX, int worldZ, int y, int topY)
+{
+    // Pure volcanic hell rock, no lava/stone/soil. Obsidian forms the sharp
+    // dark tips while the body is basalt with sparse ash/cinder streaks.
+    if (y >= topY)
+        return BlockType::Obsidian;
+    const uint32_t seed = static_cast<uint32_t>(Setting::seed);
+    const float roll = hashHellFloat3D(worldX, y, worldZ, seed + 5510u);
+    if (y == topY - 1 && roll < 0.60f)
+        return BlockType::Obsidian;
+    if (roll < 0.15f)
+        return BlockType::Obsidian;
+    if (roll < 0.25f)
+        return BlockType::Ash;
+    if (roll < 0.35f)
+        return BlockType::Cinder;
+    return BlockType::Basalt;
+}
+
+static BlockType pillarBlockMaterial(const PillarColumnSample &pillar,
+                                     int worldX, int worldZ, int y,
+                                     int baseFloorY, int topY)
+{
+    if (y < baseFloorY || y > topY)
+        return BlockType::Air;
+
+    if (pillar.spike)
+    {
+        if (y - baseFloorY < pillar.spikeBottomOffset)
+            return BlockType::Air;
+        return spikeRockMaterial(worldX, worldZ, y, topY);
+    }
+
+    // Summit cap overrides the body material.
+    if (y == topY)
+    {
+        if (pillar.crack)
+            return BlockType::Basalt;
+        return pillar.grassTop ? BlockType::Grass : BlockType::Stone;
+    }
+    if (pillar.grassTop && !pillar.crack &&
+        y >= topY - Setting::hellPillarDirtDepth)
+    {
+        return BlockType::Dirt;
+    }
+
+    const float baseTransitionHeight = Setting::hellPillarBaseTransitionHeight *
+        (0.75f + 0.50f * hashHellFloat(worldX, worldZ,
+                                       static_cast<uint32_t>(Setting::seed) + 5483));
+    const bool sideVeinCandidate = pillar.pillarIndex >= 0 &&
+        (pillar.pillarEffectiveRadius - pillar.pillarRadialDist) <=
+            Setting::hellPillarSideVeinShell;
+    const float fromBase = static_cast<float>(y - baseFloorY);
+    if (fromBase < baseTransitionHeight)
+    {
+        const float t = std::clamp(
+            fromBase / std::max(1.0f, baseTransitionHeight), 0.0f, 1.0f);
+        const float hellChance = (1.0f - smooth01(t)) * 0.90f;
+        const float roll = hashHellFloat3D(
+            worldX, y, worldZ,
+            static_cast<uint32_t>(Setting::seed) + 5480);
+        if (roll < hellChance)
+        {
+            const float pick = hashHellFloat3D(
+                worldX, y, worldZ,
+                static_cast<uint32_t>(Setting::seed) + 5481);
+            if (pick < 0.42f)
+                return BlockType::Basalt;
+            if (pick < 0.64f)
+                return BlockType::Obsidian;
+            if (pick < 0.86f)
+                return BlockType::Ash;
+            return BlockType::Cinder;
+        }
+        return BlockType::Stone;
+    }
+    if (sideVeinCandidate &&
+        isPillarSideVein(pillar, static_cast<float>(worldX),
+                         static_cast<float>(worldZ), y))
+    {
+        return BlockType::Basalt;
+    }
+    return BlockType::Stone;
+}
+
+BlockType HellTerrain::samplePillarBlockAt(int worldX, int worldZ, int y,
+                                           int baseFloorY)
+{
+    const PillarColumnSample pillar = samplePillarColumn(
+        static_cast<float>(worldX), static_cast<float>(worldZ));
+    if (pillar.mask <= 0.0f || pillar.extraHeight <= 0)
+        return BlockType::Air;
+    const int topY = std::min(Chunk::HEIGHT - 2, baseFloorY + pillar.extraHeight);
+    return pillarBlockMaterial(pillar, worldX, worldZ, y, baseFloorY, topY);
 }
 
 // ── Hash koordinat deterministik untuk per-block random dither di Hell ─────
@@ -1462,7 +1933,13 @@ BlockType HellTerrain::sampleSurfaceBlock(int worldX, int worldZ, float canyonRa
     const PillarColumnSample pillar = samplePillarColumn(
         static_cast<float>(worldX), static_cast<float>(worldZ));
     if (pillar.extraHeight > 0)
-        return pillar.basalt ? BlockType::Basalt : BlockType::Stone;
+    {
+        if (pillar.spike)
+            return BlockType::Obsidian;
+        if (pillar.crack)
+            return BlockType::Basalt;
+        return pillar.grassTop ? BlockType::Grass : BlockType::Stone;
+    }
 
     // Grass is allowed sparingly on solid hell floor surfaces, never on lava
     // or cinder.
@@ -1684,84 +2161,20 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
         }
     }
 
-    // Hell Pillar Stone towers: solid stone/basalt from the underlying
-    // dynamic floor upward. Crack columns are basalt streaks recessed by one
-    // block; the lower section of every tower has a random stone <-> hell
-    // block transition before becoming the main stone body.
+    // Hell Pillar Stone towers: solid stone from the underlying dynamic floor
+    // upward. Crack columns are pure basalt veins recessed by one block; the
+    // lower section transitions from stone into volcanic rock, and the
+    // topmost block of the non-crack surface is Grass. Base spikes only write
+    // their cone intersection, leaving air under any leaning overhang.
     if (pillar.mask > 0.0f && pillar.extraHeight > 0)
     {
         const int topY = std::min(Chunk::HEIGHT - 2, baseFloorY + pillar.extraHeight);
-        const float baseTransitionHeight = Setting::hellPillarBaseTransitionHeight *
-            (0.75f + 0.50f * hashHellFloat(worldX, worldZ,
-                                           static_cast<uint32_t>(Setting::seed) + 5483));
         for (int y = baseFloorY; y <= topY; ++y)
         {
-            BlockType body = BlockType::Stone;
-            if (pillar.crack)
-            {
-                // Dark basalt groove walls, with a recessed vein core:
-                // primary/secondary cracks expose molten lava, tertiary
-                // cracks cool to obsidian.
-                if (pillar.crackCore)
-                    body = (pillar.crackOrder <= 2)
-                        ? BlockType::Lava
-                        : BlockType::Obsidian;
-                else
-                    body = BlockType::Basalt;
-            }
-            else
-            {
-                const float fromBase = static_cast<float>(y - baseFloorY);
-                if (fromBase < baseTransitionHeight)
-                {
-                    const float t = std::clamp(
-                        fromBase / std::max(1.0f, baseTransitionHeight), 0.0f, 1.0f);
-                    const float hellChance = (1.0f - smooth01(t)) * 0.90f;
-                    const float roll = hashHellFloat3D(
-                        worldX, y, worldZ,
-                        static_cast<uint32_t>(Setting::seed) + 5480);
-                    if (roll < hellChance)
-                    {
-                        const float pick = hashHellFloat3D(
-                            worldX, y, worldZ,
-                            static_cast<uint32_t>(Setting::seed) + 5481);
-                        if (pick < 0.42f)
-                            body = BlockType::Basalt;
-                        else if (pick < 0.64f)
-                            body = BlockType::Obsidian;
-                        else if (pick < 0.86f)
-                            body = BlockType::Ash;
-                        else
-                            body = BlockType::Cinder;
-                    }
-                }
-                else
-                {
-                    // Random 3D rock inclusions instead of horizontal sine
-                    // bands (which looked like wavy stripes on pillar sides).
-                    const float inclusion = hellPillar3DNoise(
-                        static_cast<float>(worldX) * 0.085f,
-                        static_cast<float>(y) * 0.095f,
-                        static_cast<float>(worldZ) * 0.085f,
-                        static_cast<uint32_t>(Setting::seed) + 5460);
-                    if (inclusion > 0.76f)
-                    {
-                        body = inclusion > 0.86f
-                            ? BlockType::Obsidian
-                            : BlockType::Basalt;
-                    }
-                    else if (inclusion < 0.10f)
-                    {
-                        body = BlockType::Ash;
-                    }
-                }
-            }
-            chunk.blocks[x][y][z] = body;
-        }
-        if (topY >= baseFloorY)
-        {
-            chunk.blocks[x][topY][z] =
-                (pillar.crack || pillar.basalt) ? BlockType::Basalt : BlockType::Stone;
+            const BlockType material = pillarBlockMaterial(
+                pillar, worldX, worldZ, y, baseFloorY, topY);
+            if (material != BlockType::Air)
+                chunk.blocks[x][y][z] = material;
         }
         baseFloorY = topY;
     }

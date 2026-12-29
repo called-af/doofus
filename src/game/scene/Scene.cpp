@@ -11,9 +11,11 @@
 #include "../../world/terrain/TerrainSampler.h"
 #include <glad/gl.h>
 
+#include <glm/geometric.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 
 void Scene::init()
@@ -51,6 +53,8 @@ void Scene::init()
     playerModel = std::make_unique<Model>("assets/models/player.obj",
                                           "assets/models/texture.png");
 
+    shadowMap.init();
+
     // Pre-cache all shader uniform locations (eliminates glGetUniformLocation queries every frame)
     blockUniforms.cameraPos = glGetUniformLocation(shader->id, "cameraPos");
     blockUniforms.fogColor = glGetUniformLocation(shader->id, "fogColor");
@@ -63,6 +67,10 @@ void Scene::init()
     blockUniforms.view = glGetUniformLocation(shader->id, "view");
     blockUniforms.projection = glGetUniformLocation(shader->id, "projection");
     blockUniforms.uTime = glGetUniformLocation(shader->id, "uTime");
+    blockUniforms.uShadowMap = glGetUniformLocation(shader->id, "uShadowMap");
+    blockUniforms.uLightSpaceMatrix = glGetUniformLocation(shader->id, "uLightSpaceMatrix");
+    blockUniforms.uShadowEnabled = glGetUniformLocation(shader->id, "uShadowEnabled");
+    blockUniforms.uShadowStrength = glGetUniformLocation(shader->id, "uShadowStrength");
     blockUniforms.uNumPointLights = glGetUniformLocation(shader->id, "uNumPointLights");
     for (int i = 0; i < LightRegistry::MAX_LIGHTS; ++i) {
         char buf[64];
@@ -85,6 +93,10 @@ void Scene::init()
     playerUniforms.uLightDir = glGetUniformLocation(playerShader->id, "uLightDir");
     playerUniforms.uLightColor = glGetUniformLocation(playerShader->id, "uLightColor");
     playerUniforms.uAmbientColor = glGetUniformLocation(playerShader->id, "uAmbientColor");
+    playerUniforms.uShadowMap = glGetUniformLocation(playerShader->id, "uShadowMap");
+    playerUniforms.uLightSpaceMatrix = glGetUniformLocation(playerShader->id, "uLightSpaceMatrix");
+    playerUniforms.uShadowEnabled = glGetUniformLocation(playerShader->id, "uShadowEnabled");
+    playerUniforms.uShadowStrength = glGetUniformLocation(playerShader->id, "uShadowStrength");
     playerUniforms.uNumPointLights = glGetUniformLocation(playerShader->id, "uNumPointLights");
     for (int i = 0; i < LightRegistry::MAX_LIGHTS; ++i) {
         char buf[64];
@@ -262,6 +274,35 @@ void Scene::render()
     glm::vec3 nightAmbient = glm::vec3(0.03f, 0.04f, 0.07f) * (0.5f + 0.5f * moonIntensity);
     glm::vec3 activeAmbientColor = glm::mix(nightAmbient, dayAmbient, sunIntensity);
 
+    const float renderTime = (float)(SDL_GetTicks() / 1000.0);
+    const bool lightHasShadow =
+        Setting::enableShadows &&
+        std::max(activeLightColor.r,
+                 std::max(activeLightColor.g, activeLightColor.b)) > 0.02f;
+
+    // Directional shadow map pass: nearby full-detail terrain (including
+    // player-placed blocks) and the player cast shadows into one depth map.
+    bool shadowsRendered = false;
+    if (lightHasShadow)
+    {
+        const glm::vec3 shadowFocus = playerTransform.position;
+        shadowMap.begin(activeLightDir, shadowFocus);
+        world.drawShadowMap(shadowMap, shadowFocus,
+                            Setting::shadowRadius, renderTime);
+
+        if (playerModel && playerModel->mesh)
+        {
+            glDisable(GL_CULL_FACE);
+            shadowMap.setAnimateChunk(false);
+            shadowMap.setChunkSpawnTime(-1.0f);
+            shadowMap.setModelMatrix(buildPlayerMatrix());
+            playerModel->mesh->draw();
+        }
+
+        shadowMap.end();
+        shadowsRendered = true;
+    }
+
     frustum.update(projection, view);
     shader->use();
 
@@ -281,7 +322,19 @@ void Scene::render()
     glUniformMatrix4fv(blockUniforms.model, 1, GL_FALSE, glm::value_ptr(model));
     glUniformMatrix4fv(blockUniforms.view, 1, GL_FALSE, glm::value_ptr(view));
     glUniformMatrix4fv(blockUniforms.projection, 1, GL_FALSE, glm::value_ptr(projection));
-    glUniform1f(blockUniforms.uTime, (float)(SDL_GetTicks() / 1000.0));
+    glUniform1f(blockUniforms.uTime, renderTime);
+
+    glUniform1i(blockUniforms.uShadowMap, 1);
+    glUniformMatrix4fv(blockUniforms.uLightSpaceMatrix, 1, GL_FALSE,
+                       glm::value_ptr(shadowMap.getLightSpaceMatrix()));
+    glUniform1i(blockUniforms.uShadowEnabled, shadowsRendered ? 1 : 0);
+    glUniform1f(blockUniforms.uShadowStrength, Setting::shadowStrength);
+    if (shadowsRendered)
+    {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, shadowMap.getTexture());
+        glActiveTexture(GL_TEXTURE0);
+    }
 
     // ── Upload registered point lights ────────────────────────────────────
     const auto& lights = LightRegistry::getAll();
@@ -333,6 +386,18 @@ void Scene::render()
         glUniform3f(playerUniforms.uLightDir, activeLightDir.x, activeLightDir.y, activeLightDir.z);
         glUniform3f(playerUniforms.uLightColor, activeLightColor.r, activeLightColor.g, activeLightColor.b);
         glUniform3f(playerUniforms.uAmbientColor, activeAmbientColor.r, activeAmbientColor.g, activeAmbientColor.b);
+
+        glUniform1i(playerUniforms.uShadowMap, 1);
+        glUniformMatrix4fv(playerUniforms.uLightSpaceMatrix, 1, GL_FALSE,
+                           glm::value_ptr(shadowMap.getLightSpaceMatrix()));
+        glUniform1i(playerUniforms.uShadowEnabled, shadowsRendered ? 1 : 0);
+        glUniform1f(playerUniforms.uShadowStrength, Setting::shadowStrength);
+        if (shadowsRendered)
+        {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, shadowMap.getTexture());
+            glActiveTexture(GL_TEXTURE0);
+        }
 
         // ── Point lights ──────────────────────────────────────────────────
         const auto& plights = LightRegistry::getAll();

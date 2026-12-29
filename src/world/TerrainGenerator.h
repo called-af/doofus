@@ -4,6 +4,8 @@
 #include "terrain/TerrainSample.h"
 #include "terrain/HellTerrain.h"
 #include "terrain/ContinentTerrain.h"
+#include "terrain/VolcanicMountain.h"
+#include "terrain/DesertSpike.h"
 #include "biome/BiomeManager.h"
 
 #include <array>
@@ -14,12 +16,31 @@
 // Avoids re-evaluating the same terrain/climate noise 3-4 times per column.
 struct TerrainColumnSample
 {
-    int   floorH = 0;      // hell floor top
+    int   floorH = 0;      // hell floor top (includes pillars)
+    int   dynamicFloorH = 0; // dynamic hell floor before pillar addition
+    bool  hasPillar = false; // floorH is a Hell Pillar Stone column
     int   contTop = 0;     // continent surface height (0 = no island)
     int   contBot = 0;     // continent body bottom
     float pDepth = 0.0f;   // smoothstep island depth (0=edge, 1=center)
     BlockType hellSurface = BlockType::Air;
     BlockType contSurface = BlockType::Air;
+
+    // Volcanic Mountain overlays on the continent tier.
+    float volcanicMask = 0.0f;
+    bool  volcanic = false;        // mask > 0 (hell-rock / transition material)
+    bool  volcanicHollow = false;  // continent column removed by central hole
+    bool  volcanicStomach = false; // subterranean volcanic stomach chamber
+    int   stomachFloorY = 0;
+    int   stomachCeilingY = 0;
+    BlockType stomachFloorSurface = BlockType::Air;
+    bool  volcanicSpike = false; // has one or more spike spans
+    int   volcanicSpikeSpanCount = 0;
+    VolcanicSpikeSpan volcanicSpikeSpans[kMaxVolcanicSpikeSpans];
+
+    // Desert Spike overlays on wide desert continent areas.
+    bool  desertSpike = false;
+    int   desertSpikeSpanCount = 0;
+    DesertSpikeSpan desertSpikeSpans[kMaxDesertSpikeSpans];
 };
 
 struct ColumnCache
@@ -35,6 +56,12 @@ struct ColumnCache
     float crackIntensity;   // 0.0 = solid basalt bedrock, 1.0 = deep molten lava crack/river
     float pillarMask;       // 0 = not Pillar Stone biome, >0..1 = pillar biome intensity
     int pillarExtraHeight;  // >0 = stone tower/outcrop column, 0 = dynamic biome floor
+
+    // Volcanic Mountain overlay (hell-rock peak, central hole, inward spikes)
+    VolcanicColumnSample volcanic;
+
+    // Desert Spike overlay (tall rocky spires & boulders inside wide desert)
+    DesertSpikeColumnSample desertSpike;
 
     // Biome blend — cached per kolom, tidak perlu hitung ulang per Y layer
     BiomeBlend biomeBlend;
@@ -62,7 +89,7 @@ public:
     // Standalone height and block samplers (does not require loaded Chunk)
     static int sampleHeightAt(int worldX, int worldZ);
     static bool isSolidAt(int worldX, int worldZ, int y);
-    static BlockType sampleBlockAt(int worldX, int worldZ, int surfaceHeight);
+    static BlockType sampleBlockAt(int worldX, int worldZ, int y);
 
     // Standalone multi-tier samplers for LOD & physics
     static int sampleHellFloorAt(int worldX, int worldZ);

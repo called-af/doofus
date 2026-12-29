@@ -11,6 +11,7 @@
 #include "../../player/PlayerController.h"
 #include "../../renderer/Frustum.h"
 #include "../../renderer/PointLight.h"
+#include "../../renderer/ShadowMap.h"
 #include "../../renderer/Sky.h"
 #include "../../renderer/model/Model.h"
 #include "../../renderer/opengl/Shader.h"
@@ -40,6 +41,7 @@ private:
   std::unique_ptr<TextureArray> atlas;
   std::unique_ptr<Model> playerModel;
   std::unique_ptr<Shader> playerShader;
+  ShadowMap shadowMap;
 
   // World-space matrix used for the player model.
   glm::mat4 buildPlayerMatrix() const;
@@ -64,6 +66,10 @@ private:
     GLint view = -1;
     GLint projection = -1;
     GLint uTime = -1;
+    GLint uShadowMap = -1;
+    GLint uLightSpaceMatrix = -1;
+    GLint uShadowEnabled = -1;
+    GLint uShadowStrength = -1;
     // PointLight array (max 8)
     GLint uNumPointLights = -1;
     GLint uPointLightPos[8]       = {};
@@ -88,6 +94,10 @@ private:
     GLint uLightDir = -1;
     GLint uLightColor = -1;
     GLint uAmbientColor = -1;
+    GLint uShadowMap = -1;
+    GLint uLightSpaceMatrix = -1;
+    GLint uShadowEnabled = -1;
+    GLint uShadowStrength = -1;
     // PointLight array (max 8)
     GLint uNumPointLights = -1;
     GLint uPointLightPos[8]       = {};

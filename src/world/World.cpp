@@ -2,6 +2,7 @@
 #include "TerrainGenerator.h"
 #include "../core/Setting.h"
 #include "../renderer/Frustum.h"
+#include "../renderer/ShadowMap.h"
 
 #include <cmath>
 #include <cstring>
@@ -1307,5 +1308,39 @@ void World::drawLOD(const glm::vec3 &cameraPos, const Frustum &frustum,
     }
 
     glUniform1i(uIsLODLoc, 0);
+}
+
+void World::drawShadowMap(ShadowMap &shadowMap, const glm::vec3 &focus,
+                          float radius, float timeSeconds)
+{
+    shadowMap.setTime(timeSeconds);
+    shadowMap.setAnimateChunk(true);
+
+    const float minX = focus.x - radius;
+    const float maxX = focus.x + radius;
+    const float minZ = focus.z - radius;
+    const float maxZ = focus.z + radius;
+
+    for (auto &[key, chunk] : chunks)
+    {
+        if (!chunk || chunk->empty || !chunk->mesh)
+            continue;
+
+        // Cheap AABB test against the small shadow coverage square. Chunks
+        // outside it cannot cast into the visible shadow map.
+        const float chunkMinX = (float)(chunk->chunkX * Chunk::SIZE);
+        const float chunkMaxX = chunkMinX + (float)Chunk::SIZE;
+        const float chunkMinZ = (float)(chunk->chunkZ * Chunk::SIZE);
+        const float chunkMaxZ = chunkMinZ + (float)Chunk::SIZE;
+        if (chunkMaxX < minX || chunkMinX > maxX ||
+            chunkMaxZ < minZ || chunkMinZ > maxZ)
+            continue;
+
+        shadowMap.setChunkSpawnTime(chunk->spawnTime);
+        chunk->draw();
+    }
+
+    shadowMap.setAnimateChunk(false);
+    shadowMap.setChunkSpawnTime(-1.0f);
 }
 

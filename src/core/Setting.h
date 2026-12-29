@@ -116,6 +116,16 @@ public:
   static inline float cloudHeight = 420.0f;   // world Y of the cloud sheet
   static inline float cloudSpeed = 1.0f;      // wind animation multiplier
 
+  // LIGHTWEIGHT REAL-TIME SHADOWS
+  // One small directional shadow map around the player. Nearby chunks and the
+  // player cast real shadows onto terrain, blocks, and the player; distant LOD
+  // rings are not rendered into the map.
+  static inline bool  enableShadows         = true;
+  static inline int   shadowMapResolution   = 1024;
+  static inline float shadowRadius          = 80.0f;  // half-size in world blocks
+  static inline float shadowDepthExtent     = 384.0f; // light-space depth range
+  static inline float shadowStrength        = 0.68f;
+
   // WORLD HEIGHT
 
   static constexpr int worldHeight = 640;
@@ -141,6 +151,92 @@ public:
 
   static inline float mountainScale = 0.0002f;
   static inline int mountainHeight = 130;
+
+  // VOLCANIC MOUNTAIN (hell-rock biome on tall continent peaks)
+  // One 50% roll per macro cell; only cells containing a tall peak qualify.
+  static constexpr float volcanicMountainCellSize          = 1050.0f;
+  static constexpr float volcanicMountainSpawnChance       = 0.50f;
+  static constexpr float volcanicMountainMinHeight         = 285.0f;
+  static constexpr float volcanicMountainMinRadius         = 260.0f;
+  static constexpr float volcanicMountainMaxRadius         = 360.0f;
+  static constexpr float volcanicMountainWarpStrength      = 36.0f;
+  static constexpr float volcanicMountainCoreFraction      = 0.60f;
+  // Union of several mountains: one dominant central peak plus satellite
+  // peaks merged by max into a single multi-summit volcanic massif.
+  static constexpr int   volcanicMountainPeakCount                = 7;
+  static constexpr float volcanicMountainCentralPeakHeight        = 165.0f;
+  static constexpr float volcanicMountainCentralPeakRadiusFactor  = 0.54f;
+  static constexpr float volcanicMountainSatelliteMinHeight       = 70.0f;
+  static constexpr float volcanicMountainSatelliteMaxHeight       = 125.0f;
+  static constexpr float volcanicMountainSatelliteMinRadiusFactor = 0.28f;
+  static constexpr float volcanicMountainSatelliteMaxRadiusFactor = 0.42f;
+  static constexpr float volcanicMountainSatelliteMinOffsetFactor = 0.22f;
+  static constexpr float volcanicMountainSatelliteMaxOffsetFactor = 0.52f;
+
+  // Randomized surrounding hills around the volcanic massif.
+  static constexpr int   volcanicMountainMinHills           = 6;
+  static constexpr int   volcanicMountainMaxHills           = 14;
+  static constexpr float volcanicMountainHillMinHeight      = 28.0f;
+  static constexpr float volcanicMountainHillMaxHeight      = 72.0f;
+  static constexpr float volcanicMountainHillMinRadiusFactor = 0.16f;
+  static constexpr float volcanicMountainHillMaxRadiusFactor = 0.30f;
+  static constexpr float volcanicMountainHillMinOffsetFactor = 0.48f;
+  static constexpr float volcanicMountainHillMaxOffsetFactor = 0.90f;
+
+  // Central through-hole punched down past the continent body.
+  static constexpr float volcanicMountainMinHoleRadius     = 28.0f;
+  static constexpr float volcanicMountainMaxHoleRadius     = 45.0f;
+
+  // Subterranean volcanic stomach chamber below the crater mouth.
+  static constexpr int   volcanicStomachFloorY             = 26;
+  static constexpr float volcanicStomachMinRadiusFactor    = 2.4f;
+  static constexpr float volcanicStomachMaxRadiusFactor    = 3.1f;
+  static constexpr float volcanicStomachMinDomeHeight      = 95.0f;
+  static constexpr float volcanicStomachMaxDomeHeight      = 135.0f;
+  // Scattered hell-rock spikes across the inner/slope volcanic terrain.
+  static constexpr int   volcanicMountainSpikeCount        = 24;
+  static constexpr float volcanicMountainSpikeMinHeight    = 28.0f;
+  static constexpr float volcanicMountainSpikeMaxHeight    = 85.0f;
+  static constexpr float volcanicMountainSpikeMinBaseRadius = 6.0f;
+  static constexpr float volcanicMountainSpikeMaxBaseRadius = 13.5f;
+  static constexpr float volcanicMountainSpikeMinLean      = 0.45f;
+  static constexpr float volcanicMountainSpikeMaxLean      = 1.05f;
+  static constexpr float volcanicMountainSpikeHeightBias   = 1.25f;
+
+  // Additional spikes inside the crater mouth, rooted along the inner shaft
+  // wall at varying depths and pointing inward/up toward the mouth centre.
+  static constexpr int   volcanicMountainMouthSpikeCount        = 18;
+  static constexpr float volcanicMountainMouthSpikeMinHeight   = 18.0f;
+  static constexpr float volcanicMountainMouthSpikeMaxHeight   = 48.0f;
+  static constexpr float volcanicMountainMouthSpikeMinBaseRadius = 3.5f;
+  static constexpr float volcanicMountainMouthSpikeMaxBaseRadius = 7.5f;
+  static constexpr float volcanicMountainMouthSpikeMinLean     = 0.40f;
+  static constexpr float volcanicMountainMouthSpikeMaxLean     = 0.90f;
+  static constexpr float volcanicMountainMouthSpikeMaxDepth    = 75.0f;
+
+  // Scattered large spikes across the outer volcanic slopes & hills.
+  static constexpr int   volcanicMountainPerimeterSpikeCount        = 36;
+  static constexpr float volcanicMountainPerimeterSpikeMinHeight   = 35.0f;
+  static constexpr float volcanicMountainPerimeterSpikeMaxHeight   = 105.0f;
+  static constexpr float volcanicMountainPerimeterSpikeMinBaseRadius = 7.0f;
+  static constexpr float volcanicMountainPerimeterSpikeMaxBaseRadius = 15.0f;
+  static constexpr float volcanicMountainPerimeterSpikeMinLean     = 0.50f;
+  static constexpr float volcanicMountainPerimeterSpikeMaxLean     = 1.15f;
+
+  // DESERT SPIKE (tall rocky spires spawned only inside very wide Desert)
+  static constexpr float desertSpikeCellSize          = 420.0f;
+  static constexpr float desertSpikeSpawnChance       = 0.95f;
+  static constexpr float desertSpikeMinRadius         = 65.0f;
+  static constexpr float desertSpikeMaxRadius         = 105.0f;
+  static constexpr float desertSpikeWarpStrength      = 22.0f;
+  static constexpr int   desertSpikeMinCount          = 10;
+  static constexpr int   desertSpikeMaxCount          = 18;
+  static constexpr float desertSpikeMinHeight         = 75.0f;
+  static constexpr float desertSpikeMaxHeight         = 175.0f;
+  static constexpr float desertSpikeMinBaseRadius     = 12.0f;
+  static constexpr float desertSpikeMaxBaseRadius     = 28.0f;
+  static constexpr float desertSpikeMinLean           = 0.05f;
+  static constexpr float desertSpikeMaxLean           = 0.28f;
 
   // CLIMATE
 
@@ -428,20 +524,37 @@ public:
   static constexpr int   hellPillarCrackIterations          = 3;
   static constexpr float hellPillarCrackPrimaryDensity      = 0.00045f; // primary seeds per block^2
   static constexpr float hellPillarCrackDensityMultiplier   = 4.0f;     // seed density multiplier per order
-  static constexpr float hellPillarCrackPrimaryHalfWidth    = 1.20f;    // order-1 crack half-width (blocks)
+  static constexpr float hellPillarCrackPrimaryHalfWidth    = 0.90f;    // order-1 crack half-width (blocks)
   static constexpr float hellPillarCrackOrderWidthStep      = 0.20f;    // -20% relative width per order
   static constexpr float hellPillarCrackDomainScale         = 1.22f;    // domain radius / pillar radius
-  static constexpr float hellPillarCrackDepth               = 2.0f;     // blocks recessed into the rock
+  static constexpr float hellPillarCrackDepth               = 1.0f;     // blocks recessed into the rock
   // Domain warp bends straight Voronoi edges into jagged fracture lines.
   static constexpr float hellPillarCrackWarpAmplitude       = 2.30f;
   static constexpr float hellPillarCrackWarpScale           = 0.032f;
   static constexpr float hellPillarCrackWarpDetailAmplitude = 0.75f;
   static constexpr float hellPillarCrackWarpDetailScale     = 0.115f;
-  // Fraction of a crack's width occupied by the dark/deep vein core.
-  static constexpr float hellPillarCrackCoreFraction        = 0.45f;
-  static constexpr float hellPillarBasaltPatchThreshold = 0.12f; // FBM contour for basalt patches
-  static constexpr float hellPillarBaseTransitionHeight = 32.0f; // random stone/hell mix at base
-
+  // Grass only caps the summit part of each pillar; Dirt sits under it.
+  static constexpr float hellPillarGrassTopDepth        = 18.0f; // blocks below summit
+  static constexpr int   hellPillarDirtDepth            = 3;
+  // Side-wall veins: branching periodic Voronoi network on the wall face
+  // (unwrapped angle around the pillar, vertical Y).
+  static constexpr int   hellPillarSideVeinCellsAround  = 12;
+  static constexpr float hellPillarSideVeinCellHeight   = 16.0f;
+  static constexpr float hellPillarSideVeinWidth        = 0.10f;
+  static constexpr float hellPillarSideVeinShell        = 6.0f;
+  static constexpr float hellPillarBaseTransitionHeight = 32.0f; // random stone/volcanic mix at base
+  // Jagged hell-rock spikes/ thorns leaning outward around each pillar foot.
+  // Built purely from volcanic hell materials (no lava, stone, grass or dirt).
+  static constexpr int   hellPillarSpikeCount         = 16;
+  static constexpr float hellPillarSpikeMinHeight     = 12.0f;
+  static constexpr float hellPillarSpikeMaxHeight     = 54.0f;
+  static constexpr float hellPillarSpikeMinBaseRadius = 4.0f;
+  static constexpr float hellPillarSpikeMaxBaseRadius = 9.0f;
+  static constexpr float hellPillarSpikeMinLean       = 0.45f;
+  static constexpr float hellPillarSpikeMaxLean       = 0.95f;
+  static constexpr float hellPillarSpikeAnchorMin     = 0.74f;
+  static constexpr float hellPillarSpikeAnchorMax     = 0.96f;
+  static constexpr float hellPillarSpikeHeightBias    = 1.20f;
 
   // FOG
 

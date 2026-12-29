@@ -14,7 +14,10 @@ public:
     static float getPillarBiomeMask(float worldX, float worldZ);
     static int getPillarExtraHeight(float worldX, float worldZ);
     
+    static int sampleBaseFloorHeight(int worldX, int worldZ);
     static int sampleFloorHeight(int worldX, int worldZ);
+    // Material at a specific Y inside a pillar column (matches chunk generation).
+    static BlockType samplePillarBlockAt(int worldX, int worldZ, int y, int baseFloorY);
     static BlockType sampleBlock(int worldX, int worldZ, int surfaceHeight);
     static BlockType sampleSurfaceBlock(int worldX, int worldZ, float canyonRatio, float crackIntensity);
     static Biome* getBiome(int worldX, int worldZ);
