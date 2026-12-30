@@ -5,11 +5,20 @@
 #include "../noise/FBMNoise.h"
 #include "../noise/RidgeNoise.h"
 #include "TerrainSampler.h"
+#include "RockPalette.h"
 #include "../../core/Setting.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+
+// Dressing hell/volcanic material dengan palet batu baru (skoria, belerang,
+// membara) supaya voxel & LOD memilih material identik per posisi dunia.
+static inline BlockType dressHellBlock(int worldX, int worldZ, int y, BlockType base)
+{
+    return RockPalette::hellBodyBlock(
+        worldX, worldZ, y, base, RockPalette::bodyPatch(worldX, worldZ));
+}
 #include <limits>
 #include <unordered_set>
 #include <utility>
@@ -1818,12 +1827,17 @@ static BlockType pillarBlockMaterial(const PillarColumnSample &pillar,
         return spikeRockMaterial(worldX, worldZ, y, topY);
     }
 
+    // Palet patch per kolom untuk gradasi batu menara (dibaca juga body pass).
+    const float rockPatch = RockPalette::bodyPatch(worldX, worldZ);
+
     // Summit cap overrides the body material.
     if (y == topY)
     {
         if (pillar.crack)
-            return BlockType::Basalt;
-        return pillar.grassTop ? BlockType::Grass : BlockType::Stone;
+            return dressHellBlock(worldX, worldZ, y, BlockType::Basalt);
+        return pillar.grassTop
+            ? BlockType::Grass
+            : RockPalette::mountainTopBlock(worldX, worldZ, y, topY, rockPatch);
     }
     if (pillar.grassTop && !pillar.crack &&
         y >= topY - Setting::hellPillarDirtDepth)
@@ -1851,23 +1865,27 @@ static BlockType pillarBlockMaterial(const PillarColumnSample &pillar,
             const float pick = hashHellFloat3D(
                 worldX, y, worldZ,
                 static_cast<uint32_t>(Setting::seed) + 5481);
-            if (pick < 0.42f)
+            if (pick < 0.34f)
                 return BlockType::Basalt;
-            if (pick < 0.64f)
+            if (pick < 0.52f)
                 return BlockType::Obsidian;
-            if (pick < 0.86f)
+            if (pick < 0.66f)
                 return BlockType::Ash;
-            return BlockType::Cinder;
+            if (pick < 0.76f)
+                return BlockType::Cinder;
+            if (pick < 0.88f)
+                return BlockType::Scoria;
+            return BlockType::SulfurStone;
         }
-        return BlockType::Stone;
+        return RockPalette::mountainBodyBlock(worldX, worldZ, y, topY, rockPatch);
     }
     if (sideVeinCandidate &&
         isPillarSideVein(pillar, static_cast<float>(worldX),
                          static_cast<float>(worldZ), y))
     {
-        return BlockType::Basalt;
+        return dressHellBlock(worldX, worldZ, y, BlockType::Basalt);
     }
-    return BlockType::Stone;
+    return RockPalette::mountainBodyBlock(worldX, worldZ, y, topY, rockPatch);
 }
 
 BlockType HellTerrain::samplePillarBlockAt(int worldX, int worldZ, int y,
@@ -2084,7 +2102,8 @@ BlockType HellTerrain::sampleBlock(int worldX, int worldZ, int surfaceHeight)
 {
     float canyonRatio = getCanyonDepthRatio(static_cast<float>(worldX), static_cast<float>(worldZ));
     float crackIntensity = getCrackIntensity(static_cast<float>(worldX), static_cast<float>(worldZ), canyonRatio);
-    return sampleSurfaceBlock(worldX, worldZ, canyonRatio, crackIntensity);
+    return dressHellBlock(worldX, worldZ, surfaceHeight,
+                          sampleSurfaceBlock(worldX, worldZ, canyonRatio, crackIntensity));
 }
 
 Biome* HellTerrain::getBiome(int worldX, int worldZ)
@@ -2128,18 +2147,19 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
         // Always keep a basalt -> ash/obsidian -> lava stack under a
         // fissure, so normal stone never borders exposed lava directly.
         if (depthFromSurface >= 3)
-            chunk.blocks[x][y][z] = BlockType::Basalt;
+            chunk.blocks[x][y][z] = dressHellBlock(worldX, worldZ, y, BlockType::Basalt);
         else if (surfaceMaterial == BlockType::Lava)
             chunk.blocks[x][y][z] = (depthFromSurface == 0)
                 ? BlockType::Lava
-                : (depthFromSurface == 1 ? BlockType::Obsidian : BlockType::Ash);
+                : dressHellBlock(worldX, worldZ, y,
+                                 (depthFromSurface == 1 ? BlockType::Obsidian : BlockType::Ash));
         else if (depthFromSurface == 0)
             chunk.blocks[x][y][z] = surfaceMaterial;
         else if (depthFromSurface == 1 &&
                  (surfaceMaterial == BlockType::Obsidian || surfaceMaterial == BlockType::Cinder))
-            chunk.blocks[x][y][z] = BlockType::Obsidian;
+            chunk.blocks[x][y][z] = dressHellBlock(worldX, worldZ, y, BlockType::Obsidian);
         else
-            chunk.blocks[x][y][z] = BlockType::Basalt;
+            chunk.blocks[x][y][z] = dressHellBlock(worldX, worldZ, y, BlockType::Basalt);
     }
 
     // Spires and Jagged Crags on solid crust plates. For pillar-biome columns
@@ -2154,7 +2174,9 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
             spikeHeight = std::min(spikeHeight, Setting::hellCanyonRimY - 4);
             for (int y = baseFloorY + 1; y <= spikeHeight; ++y)
             {
-                chunk.blocks[x][y][z] = (spikeNoise > 0.72f) ? BlockType::Obsidian : BlockType::Basalt;
+                chunk.blocks[x][y][z] = dressHellBlock(
+                    worldX, worldZ, y,
+                    (spikeNoise > 0.72f) ? BlockType::Obsidian : BlockType::Basalt);
             }
             if (spikeHeight > baseFloorY)
                 baseFloorY = spikeHeight;
@@ -2185,5 +2207,7 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
 void HellTerrain::generateColumnSurface(Chunk &chunk, int x, int z, int y, int worldX, int worldZ,
                                         float canyonRatio, float crackIntensity)
 {
-    chunk.blocks[x][y][z] = sampleSurfaceBlock(worldX, worldZ, canyonRatio, crackIntensity);
+    chunk.blocks[x][y][z] = dressHellBlock(
+        worldX, worldZ, y,
+        sampleSurfaceBlock(worldX, worldZ, canyonRatio, crackIntensity));
 }

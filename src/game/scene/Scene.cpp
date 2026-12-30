@@ -5,6 +5,7 @@
 #include "../../platform/input/Input.h"
 #include "../../renderer/PointLight.h"
 #include "../../renderer/opengl/TextureArray.h"
+#include "../../renderer/opengl/Texture.h"
 #include "../../renderer/ui/Crosshair.h"
 #include "../../world/biome/BiomeManager.h"
 #include "../../world/climate/ClimateSampler.h"
@@ -44,8 +45,40 @@ void Scene::init()
             "assets/textures/obsidian.png",     // Layer 7
             "assets/textures/ash.png",          // Layer 8
             "assets/textures/cinder.png",       // Layer 9
+            "assets/textures/red_sand.png",     // Layer 10
+            "assets/textures/sandstone.png",    // Layer 11
+            "assets/textures/terracotta.png",   // Layer 12
+            "assets/textures/water.png",        // Layer 13
+            "assets/textures/oak_log.png",      // Layer 14
+            "assets/textures/oak_log_top.png",  // Layer 15
+            "assets/textures/birch_log.png",    // Layer 16
+            "assets/textures/birch_log_top.png",// Layer 17
+            "assets/textures/oak_leaves.png",   // Layer 18
+            "assets/textures/birch_leaves.png", // Layer 19
+            "assets/textures/pine_leaves.png",  // Layer 20
+            "assets/textures/mossy_stone.png",   // Layer 21 — MossyStone (plains)
+            "assets/textures/granite.png",       // Layer 22 — Granite (plains)
+            "assets/textures/clay.png",          // Layer 23 — Clay (plains)
+            "assets/textures/siltstone.png",     // Layer 24 — Siltstone (desert)
+            "assets/textures/gypsum.png",        // Layer 25 — Gypsum (desert)
+            "assets/textures/laterite.png",      // Layer 26 — Laterite (desert)
+            "assets/textures/scoria.png",        // Layer 27 — Scoria (hell)
+            "assets/textures/sulfur_stone.png",  // Layer 28 — SulfurStone (hell)
+            "assets/textures/smolder_rock.png",  // Layer 29 — SmolderRock (hell)
+            "assets/textures/snow.png",          // Layer 30 — Snow (snow biome)
+            "assets/textures/ice.png",           // Layer 31 — Ice (snow biome)
+            "assets/textures/frost_stone.png",   // Layer 32 — FrostStone (snow biome)
+            "assets/textures/travertine.png",     // Layer 33 — Travertine (desert terrace/oasis)
+            "assets/textures/banded_sandstone.png", // Layer 34 — BandedSandstone (desert terrace)
+            "assets/textures/oasis_marble.png",   // Layer 35 — OasisMarble (desert oasis)
+            "assets/textures/schist.png",         // Layer 36 — Schist (mountain slope)
+            "assets/textures/gneiss.png",         // Layer 37 — Gneiss (mountain mid)
+            "assets/textures/summit_marble.png",   // Layer 38 — SummitMarble (mountain peak)
         },
         16, true);
+
+    biomeColormap = std::make_unique<Texture>(
+        "assets/textures/biome_colormap.png", false, true);
 
     playerShader = std::make_unique<Shader>("assets/shaders/model.vert",
                                             "assets/shaders/model.frag");
@@ -54,6 +87,11 @@ void Scene::init()
                                           "assets/models/texture.png");
 
     shadowMap.init();
+
+    shader->use();
+    // Biome colormap tint texture (bound once — sampler only reads it)
+    biomeColormap->bind(2);
+    glUniform1i(glGetUniformLocation(shader->id, "uBiomeColormap"), 2);
 
     // Pre-cache all shader uniform locations (eliminates glGetUniformLocation queries every frame)
     blockUniforms.cameraPos = glGetUniformLocation(shader->id, "cameraPos");

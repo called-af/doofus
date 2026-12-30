@@ -3,6 +3,7 @@
 #include "ContinentTerrain.h"
 #include "TerrainSample.h"
 #include "TerrainSampler.h"
+#include "RockPalette.h"
 #include "../noise/Noise.h"
 #include "../noise/FBMNoise.h"
 #include "../../core/Setting.h"
@@ -121,7 +122,14 @@ BlockType sampleBiomeTransitionBlock(int worldX, int worldZ, int y)
         return BiomeManager::blendedTopBlock(blend, worldX, worldZ);
     if (y >= top - 3)
         return BiomeManager::blendedMiddleBlock(blend, worldX, worldZ);
-    return BlockType::Stone;
+    // Batuan gradasi kasar mengikuti family biome sekitar gunung vulkanik.
+    const BiomeFamily family = BiomeManager::blendFamily(blend);
+    const float patch = RockPalette::bodyPatch(worldX, worldZ);
+    if (family == BiomeFamily::Mountain)
+        return RockPalette::mountainBodyBlock(worldX, worldZ, y, top, patch);
+    if (family == BiomeFamily::Desert)
+        return RockPalette::desertBodyBlock(worldX, worldZ, y, top, patch);
+    return RockPalette::plainsBodyBlock(worldX, worldZ, y, top, patch);
 }
 
 BlockType sampleHellRockBlock(int worldX, int worldZ, int y, uint32_t seed)
@@ -133,12 +141,18 @@ BlockType sampleHellRockBlock(int worldX, int worldZ, int y, uint32_t seed)
     const float detail = hashVolcanicFloat3D(worldX, y, worldZ, seed + 9612u);
     const float value = std::clamp(patch * 0.39f + 0.5f + detail * 0.22f, 0.0f, 1.0f);
 
-    if (value < 0.15f)
+    if (value < 0.12f)
         return BlockType::Obsidian;
-    if (value < 0.33f)
+    if (value < 0.30f)
         return BlockType::Cinder;
-    if (value < 0.55f)
+    if (value < 0.46f)
+        return BlockType::Scoria;
+    if (value < 0.62f)
         return BlockType::Ash;
+    if (value < 0.74f)
+        return BlockType::SulfurStone;
+    if (value < 0.84f)
+        return BlockType::SmolderRock;
     return BlockType::Basalt;
 }
 
@@ -1129,6 +1143,32 @@ bool VolcanicMountain::isHollow(int worldX, int worldZ)
     return sampleColumn(worldX, worldZ).hollow;
 }
 
+bool VolcanicMountain::hasSpawnedCenterNear(float worldX, float worldZ, float maxDist)
+{
+    const float cellSize = Setting::volcanicMountainCellSize;
+    const int range = static_cast<int>(
+        std::ceil((maxDist + cellSize) / cellSize));
+    const int baseCellX = static_cast<int>(std::floor(worldX / cellSize));
+    const int baseCellZ = static_cast<int>(std::floor(worldZ / cellSize));
+    const uint32_t seedBase = static_cast<uint32_t>(Setting::seed);
+
+    for (int dz = -range; dz <= range; ++dz)
+    {
+        for (int dx = -range; dx <= range; ++dx)
+        {
+            const VolcanicLayout &layout =
+                getLayout(baseCellX + dx, baseCellZ + dz, seedBase);
+            if (!layout.spawned)
+                continue;
+            const float ddx = layout.centerX - worldX;
+            const float ddz = layout.centerZ - worldZ;
+            if (ddx * ddx + ddz * ddz <= maxDist * maxDist)
+                return true;
+        }
+    }
+    return false;
+}
+
 int VolcanicMountain::applyTerrainHeight(int rawHeight,
                                          const VolcanicColumnSample &sample)
 {
@@ -1173,10 +1213,16 @@ BlockType VolcanicMountain::sampleSpikeBlock(int worldX, int worldZ, int y, int 
         return BlockType::Obsidian;
     if (roll < 0.15f)
         return BlockType::Obsidian;
-    if (roll < 0.25f)
+    if (roll < 0.28f)
+        return BlockType::SmolderRock;
+    if (roll < 0.42f)
+        return BlockType::Scoria;
+    if (roll < 0.54f)
         return BlockType::Ash;
-    if (roll < 0.35f)
+    if (roll < 0.64f)
         return BlockType::Cinder;
+    if (roll < 0.72f)
+        return BlockType::SulfurStone;
     return BlockType::Basalt;
 }
 
@@ -1210,11 +1256,13 @@ BlockType VolcanicMountain::sampleStomachFloorBlock(int worldX, int worldZ)
     const float detail = hashVolcanicFloat(worldX, worldZ, seed + 9641u);
     const float val = crust * 0.80f + detail * 0.20f;
 
-    if (val < 0.62f)
+    if (val < 0.55f)
         return BlockType::Lava;
-    if (val < 0.78f)
+    if (val < 0.70f)
         return BlockType::Obsidian;
-    if (val < 0.90f)
-        return BlockType::Basalt;
-    return BlockType::Cinder;
+    if (val < 0.80f)
+        return BlockType::SmolderRock;
+    if (val < 0.92f)
+        return BlockType::Scoria;
+    return BlockType::SulfurStone;
 }

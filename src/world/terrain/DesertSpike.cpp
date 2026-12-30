@@ -155,7 +155,8 @@ void computeMoundMetrics(const DesertSpikeLayout &layout, float rawDx, float raw
 }
 
 void computeColumnMetrics(const DesertSpikeLayout &layout, int worldX, int worldZ,
-                          float &outMask, float &outHeightOffset, float &outRockMask)
+                          float &outMask, float &outHeightOffset, float &outRockMask,
+                          float &outTransition)
 {
     const float rawDx = static_cast<float>(worldX) - layout.centerX;
     const float rawDz = static_cast<float>(worldZ) - layout.centerZ;
@@ -178,14 +179,22 @@ void computeColumnMetrics(const DesertSpikeLayout &layout, int worldX, int world
     outMask = 0.0f;
     outHeightOffset = 0.0f;
     outRockMask = 0.0f;
+    outTransition = 0.0f;
     if (dist >= effOuter)
         return;
 
     const float coreEdge = effOuter * 0.65f;
     if (dist <= coreEdge)
+    {
         outMask = 1.0f;
+        outTransition = 0.0f;
+    }
     else
-        outMask = smoothstep01((effOuter - dist) / std::max(1.0f, effOuter - coreEdge));
+    {
+        const float outerT = (dist - coreEdge) / std::max(1.0f, effOuter - coreEdge);
+        outMask = smoothstep01(1.0f - outerT);
+        outTransition = std::clamp(outerT, 0.0f, 1.0f);
+    }
 
     float moundH = 0.0f;
     float boulderMask = 0.0f;
@@ -476,7 +485,8 @@ DesertSpikeLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
         float mask = 0.0f;
         float offset = 0.0f;
         float rockMask = 0.0f;
-        computeColumnMetrics(layout, wx, wz, mask, offset, rockMask);
+        float transition = 0.0f;
+        computeColumnMetrics(layout, wx, wz, mask, offset, rockMask, transition);
         return std::clamp(rawTop + static_cast<int>(std::lround(offset)), 1, Setting::worldHeight - 4);
     };
 
@@ -544,7 +554,8 @@ DesertSpikeLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
             float mask = 0.0f;
             float offset = 0.0f;
             float rockMask = 0.0f;
-            computeColumnMetrics(layout, ax, az, mask, offset, rockMask);
+            float transition = 0.0f;
+            computeColumnMetrics(layout, ax, az, mask, offset, rockMask, transition);
             if (mask < 0.35f)
                 continue;
 
@@ -666,10 +677,12 @@ DesertSpikeColumnSample DesertSpike::sampleColumn(int worldX, int worldZ)
             float mask = 0.0f;
             float heightOffset = 0.0f;
             float rockMask = 0.0f;
-            computeColumnMetrics(layout, worldX, worldZ, mask, heightOffset, rockMask);
+            float transition = 0.0f;
+            computeColumnMetrics(layout, worldX, worldZ, mask, heightOffset, rockMask, transition);
             out.mask = std::max(out.mask, mask);
             out.heightOffset = std::max(out.heightOffset, heightOffset);
             out.rockMask = std::max(out.rockMask, rockMask);
+            out.transition = std::max(out.transition, transition);
 
             for (int k = 0; k < layout.spikeCount; ++k)
             {
@@ -735,7 +748,8 @@ int DesertSpike::applyTerrainHeight(int rawHeight, const DesertSpikeColumnSample
 }
 
 BlockType DesertSpike::sampleBodyBlock(int worldX, int worldZ, int y, int topY,
-                                       float mask, float rockMask)
+                                       float mask, float rockMask,
+                                       float transition)
 {
     const uint32_t seed = static_cast<uint32_t>(Setting::seed);
     if (y < topY - 3)
@@ -750,17 +764,50 @@ BlockType DesertSpike::sampleBodyBlock(int worldX, int worldZ, int y, int topY,
     const float rockRoll = std::clamp(white * 0.45f + patch * 0.55f, 0.0f, 1.0f);
     const float rockThreshold = std::clamp(rockMask * 0.85f + mask * 0.12f, 0.0f, 0.92f);
 
+    BlockType block = BlockType::Sand;
     if (rockRoll < rockThreshold)
     {
         const float detail = hashDesertFloat3D(worldX, y, worldZ, seed + 7303u);
-        if (detail < 0.48f)
-            return BlockType::Basalt;
-        if (detail < 0.85f)
-            return BlockType::Stone;
-        return BlockType::Dirt;
+        if (detail < 0.36f)
+            block = BlockType::Siltstone;
+        else if (detail < 0.60f)
+            block = BlockType::Laterite;
+        else if (detail < 0.78f)
+            block = BlockType::Gypsum;
+        else if (detail < 0.92f)
+            block = BlockType::BandedSandstone;
+        else
+            block = BlockType::Granite;
     }
 
-    return BlockType::Sand;
+    // Outer skirt transitions to the actual neighboring biome materials so the
+    // Desert Spike overlay does not end in a hard sand/rock seam.
+    if (transition > 0.0f)
+    {
+        const float blendT = smoothstep01(transition);
+        const float edgeWhite = hashDesertFloat(worldX, worldZ, seed + 7321u);
+        const float edgeCluster = 0.5f + 0.5f * Noise::smooth(
+            static_cast<float>(worldX) * 0.085f,
+            static_cast<float>(worldZ) * 0.085f,
+            static_cast<int>(seed + 7322u));
+        const float dither = std::clamp(edgeWhite * 0.65f + edgeCluster * 0.35f,
+                                        0.0f, 0.9999f);
+        if (dither < blendT)
+        {
+            const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
+            const float raw = (terrain.plateau - Setting::plateauThreshold) /
+                              (1.0f - Setting::plateauThreshold);
+            const float pRaw = std::clamp(raw, 0.0f, 1.0f);
+            const float pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
+            const ClimateSample climate = ClimateSampler::sample(worldX, worldZ);
+            const BiomeBlend blend = BiomeManager::getBlend(terrain, climate, pDepth);
+            block = (y == topY)
+                ? BiomeManager::blendedTopBlock(blend, worldX, worldZ)
+                : BiomeManager::blendedMiddleBlock(blend, worldX, worldZ);
+        }
+    }
+
+    return block;
 }
 
 BlockType DesertSpike::sampleSpikeBlock(int worldX, int worldZ, int y,
@@ -778,34 +825,36 @@ BlockType DesertSpike::sampleSpikeBlock(int worldX, int worldZ, int y,
     const float roll = hashDesertFloat3D(worldX, y, worldZ, seed + 7311u);
     const float val = std::clamp(strata * 0.55f + roll * 0.45f, 0.0f, 1.0f);
 
-    // Lower ~30% rocky base: mostly Basalt & Stone (matching desert_spike.jpeg).
+    // Lower ~30% rocky base: laterit & lanau (menyatu dengan strata gurun).
     if (hFrac < 0.30f)
     {
-        if (val < 0.54f)
-            return BlockType::Basalt;
+        if (val < 0.42f)
+            return BlockType::Laterite;
+        if (val < 0.72f)
+            return BlockType::Siltstone;
         if (val < 0.90f)
-            return BlockType::Stone;
-        return BlockType::Dirt;
+            return BlockType::BandedSandstone;
+        return BlockType::Basalt;
     }
 
-    // Transition 30%..44%: mix of Basalt/Stone and Sand/Dirt.
+    // Transition 30%..44%: campuran batu gurun & pasir.
     if (hFrac < 0.44f)
     {
-        if (val < 0.35f)
-            return BlockType::Basalt;
-        if (val < 0.55f)
-            return BlockType::Stone;
-        if (val < 0.72f)
-            return BlockType::Dirt;
+        if (val < 0.30f)
+            return BlockType::Laterite;
+        if (val < 0.52f)
+            return BlockType::Siltstone;
+        if (val < 0.70f)
+            return BlockType::Gypsum;
         return BlockType::Sand;
     }
 
-    // Upper ~56% spire: dominant Sand with earthy Dirt & Stone/Basalt streaks.
+    // Upper ~56% spire: dominant Sand with earthy Gypsum & Siltstone streaks.
     if (val < 0.70f)
         return BlockType::Sand;
-    if (val < 0.86f)
-        return BlockType::Dirt;
+    if (val < 0.84f)
+        return BlockType::Gypsum;
     if (val < 0.94f)
-        return BlockType::Stone;
-    return BlockType::Basalt;
+        return BlockType::Siltstone;
+    return BlockType::BandedSandstone;
 }

@@ -153,9 +153,10 @@ public:
   static inline int mountainHeight = 130;
 
   // VOLCANIC MOUNTAIN (hell-rock biome on tall continent peaks)
-  // One 50% roll per macro cell; only cells containing a tall peak qualify.
-  static constexpr float volcanicMountainCellSize          = 1050.0f;
-  static constexpr float volcanicMountainSpawnChance       = 0.50f;
+  // One roll per macro cell; only cells containing a tall peak qualify.
+  // Slightly rarer and spaced farther apart than before.
+  static constexpr float volcanicMountainCellSize          = 1100.0f;
+  static constexpr float volcanicMountainSpawnChance       = 0.38f;
   static constexpr float volcanicMountainMinHeight         = 285.0f;
   static constexpr float volcanicMountainMinRadius         = 260.0f;
   static constexpr float volcanicMountainMaxRadius         = 360.0f;
@@ -223,9 +224,135 @@ public:
   static constexpr float volcanicMountainPerimeterSpikeMinLean     = 0.50f;
   static constexpr float volcanicMountainPerimeterSpikeMaxLean     = 1.15f;
 
+  // FROST MOUNTAIN (snow/ice massif on the tallest continent peaks)
+  // Rarer and taller than the volcanic mountain, and its macro cells keep a
+  // large minimum separation from any spawned volcanic mountain so the two
+  // variants never share a horizon.
+  static constexpr float frostMountainCellSize            = 1200.0f;  // larger cells → rarer spawn
+  static constexpr float frostMountainCellPhase           = 40.0f;   // grid offset vs volcanic cells
+  static constexpr float frostMountainSpawnChance         = 0.35f;   // rarer: was 0.60
+  static constexpr float frostMountainMinVolcanicSeparation = 1700.0f; // farther: was 1200
+  static constexpr float frostMountainMinHeight           = 290.0f;  // higher than volcanic (285)
+  static constexpr float frostMountainMinRadius           = 280.0f;  // similar to volcanic range
+  static constexpr float frostMountainMaxRadius           = 380.0f;
+  static constexpr float frostMountainWarpStrength        = 36.0f;
+  static constexpr float frostMountainCoreFraction        = 0.55f;
+  static constexpr float frostMountainBlendWidth         = 0.40f;
+  // Single pointed summit — wider and gentler than volcanic (exponent 1.8
+  // keeps the foot very gradual, upper quarter steepens naturally).
+  // No flat summit cap (flatFraction near 0) so the tip tapers properly.
+  static constexpr float frostMountainCentralPeakHeight        = 210.0f;  // taller than volcanic (165)
+  static constexpr float frostMountainCentralPeakRadiusFactor  = 0.75f;   // wider base than volcanic (0.54)
+  static constexpr float frostMountainSummitFlatFraction       = 0.06f;   // almost no flat cap
+  static constexpr float frostMountainSummitExponent           = 1.80f;   // very gentle lower flank
+  static constexpr float frostMountainMouthRadiusFactor        = 0.08f;
+  static constexpr float frostMountainMouthDepth               = 6.0f;
+  // No satellite summits — single peak only.
+  static constexpr int   frostMountainSatelliteMinCount   = 0;
+  static constexpr int   frostMountainSatelliteMaxCount   = 0;
+  static constexpr float frostMountainSatelliteMinHeight  = 0.0f;
+  static constexpr float frostMountainSatelliteMaxHeight  = 0.0f;
+  static constexpr float frostMountainSatelliteMinRadiusFactor = 0.30f;
+  static constexpr float frostMountainSatelliteMaxRadiusFactor = 0.46f;
+  static constexpr float frostMountainSatelliteMinOffsetFactor = 0.30f;
+  static constexpr float frostMountainSatelliteMaxOffsetFactor = 0.55f;
+  // No shoulder bumps — flanks stay clean for the star silhouette.
+  static constexpr float frostMountainShoulderMinHeight       = 0.0f;
+  static constexpr float frostMountainShoulderMaxHeight       = 0.0f;
+  static constexpr float frostMountainShoulderMinRadiusFactor = 0.68f;
+  static constexpr float frostMountainShoulderMaxRadiusFactor = 0.90f;
+  static constexpr float frostMountainShoulderMinOffsetFactor = 0.48f;
+  static constexpr float frostMountainShoulderMaxOffsetFactor = 0.66f;
+  // Small talus hills only around the outer foot.
+  static constexpr int   frostMountainMinHills             = 5;
+  static constexpr int   frostMountainMaxHills             = 10;
+  static constexpr float frostMountainHillMinHeight       = 18.0f;
+  static constexpr float frostMountainHillMaxHeight       = 50.0f;
+  static constexpr float frostMountainHillMinRadiusFactor = 0.20f;
+  static constexpr float frostMountainHillMaxRadiusFactor = 0.38f;
+  static constexpr float frostMountainHillMinOffsetFactor = 0.60f;
+  static constexpr float frostMountainHillMaxOffsetFactor = 1.00f;
+  // Star arms + canyon valleys:
+  //   armCount     — number of arms (star points), equals number of canyons
+  //   armStrength  — fraction of base height added along each arm ridge
+  //   canyonDepth  — fraction of base height carved into each inter-arm valley
+  //   canyonWidth  — angular half-width of each canyon in radians
+  //   canyonRadialFade — how far out from center the canyons are deep (0-1)
+  static constexpr int   frostMountainArmCount         = 5;
+  static constexpr float frostMountainArmStrength      = 0.28f;
+  static constexpr float frostMountainCanyonDepth      = 0.50f;
+  static constexpr float frostMountainCanyonWidth      = 0.50f;  // radians
+  static constexpr float frostMountainCanyonRadialFade = 0.50f;
+  // 5 rock ribs = one per arm, separated by spruce-floored canyons.
+  static constexpr int   frostMountainRidgeCount    = 5;
+  static constexpr float frostMountainRidgeStrength = 0.20f;
+  // Cirque bowl carved into one flank: ice-spike cluster sits at its head and
+  // a flat frozen lake fills its floor.
+  static constexpr float frostMountainCirqueHalfWidth = 0.62f;   // radians
+  static constexpr float frostMountainCirqueInnerFrac = 0.34f;
+  static constexpr float frostMountainCirqueOuterFrac = 0.80f;
+  static constexpr float frostMountainCirqueCarve     = 0.42f;
+  static constexpr float frostMountainLakeStart       = 0.58f;  // cirque mask where ice starts
+  static constexpr float frostMountainLakeFull         = 0.82f;  // cirque mask where lake is flat
+  // Ice spike cluster at the cirque head: one giant, a few medium, many small.
+  static constexpr int   frostMountainGiantSpikeCount       = 1;
+  static constexpr float frostMountainGiantSpikeMinHeight  = 62.0f;
+  static constexpr float frostMountainGiantSpikeMaxHeight   = 88.0f;
+  static constexpr float frostMountainGiantSpikeMinRadius  = 9.0f;
+  static constexpr float frostMountainGiantSpikeMaxRadius  = 13.0f;
+  static constexpr int   frostMountainMediumSpikeMinCount  = 3;
+  static constexpr int   frostMountainMediumSpikeMaxCount  = 5;
+  static constexpr float frostMountainMediumSpikeMinHeight = 26.0f;
+  static constexpr float frostMountainMediumSpikeMaxHeight = 48.0f;
+  static constexpr float frostMountainMediumSpikeMinRadius = 5.0f;
+  static constexpr float frostMountainMediumSpikeMaxRadius = 8.0f;
+  static constexpr int   frostMountainSmallSpikeMinCount   = 9;
+  static constexpr int   frostMountainSmallSpikeMaxCount   = 16;
+  static constexpr float frostMountainSmallSpikeMinHeight  = 9.0f;
+  static constexpr float frostMountainSmallSpikeMaxHeight   = 20.0f;
+  static constexpr float frostMountainSmallSpikeMinRadius  = 2.5f;
+  static constexpr float frostMountainSmallSpikeMaxRadius  = 4.5f;
+  // Serac rows along the broken glacier slope inside the cirque band.
+  static constexpr int   frostMountainSeracMinCount    = 8;
+  static constexpr int   frostMountainSeracMaxCount    = 12;
+  static constexpr float frostMountainSeracMinHeight   = 14.0f;
+  static constexpr float frostMountainSeracMaxHeight   = 30.0f;
+  static constexpr float frostMountainSeracMinRadius   = 4.0f;
+  static constexpr float frostMountainSeracMaxRadius   = 7.0f;
+  // Hanging icicles under the shoulder cliffs (spans taper downward).
+  static constexpr int   frostMountainIcicleMinCount   = 8;
+  static constexpr int   frostMountainIcicleMaxCount   = 14;
+  static constexpr float frostMountainIcicleMinHeight  = 10.0f;
+  static constexpr float frostMountainIcicleMaxHeight  = 24.0f;
+  static constexpr float frostMountainIcicleMinRadius  = 1.5f;
+  static constexpr float frostMountainIcicleMaxRadius  = 3.2f;
+  // Foreground talus spikes: moderate count, always guaranteed (min ≥ 4).
+  // These sit at 0.80-1.10× outerRadius — right at the foot of the massif.
+  static constexpr int   frostMountainForegroundSpikeMinCount  = 4;    // was 5 — but was actually rare
+  static constexpr int   frostMountainForegroundSpikeMaxCount  = 8;
+  static constexpr float frostMountainForegroundSpikeMinHeight = 10.0f;
+  static constexpr float frostMountainForegroundSpikeMaxHeight = 22.0f;
+  static constexpr float frostMountainForegroundSpikeMinRadius = 2.5f;
+  static constexpr float frostMountainForegroundSpikeMaxRadius = 5.0f;
+  // Outer talus spikes: sparse (2-5), scattered at 0.90-1.20× outerRadius so
+  // a few lone ice pillars frame the very foot.  Rare enough to feel natural,
+  // guaranteed enough to always be present.
+  static constexpr int   frostMountainOuterTalusSpikeMinCount  = 2;
+  static constexpr int   frostMountainOuterTalusSpikeMaxCount  = 5;
+  static constexpr float frostMountainOuterTalusSpikeMinHeight = 7.0f;
+  static constexpr float frostMountainOuterTalusSpikeMaxHeight = 16.0f;
+  static constexpr float frostMountainOuterTalusSpikeMinRadius = 1.8f;
+  static constexpr float frostMountainOuterTalusSpikeMaxRadius = 4.0f;
+  static constexpr float frostMountainOuterTalusMinDist        = 0.90f; // × outerRadius
+  static constexpr float frostMountainOuterTalusMaxDist        = 1.18f; // × outerRadius
+  // Shared spike shaping: lean magnitude and height bias.
+  static constexpr float frostMountainSpikeMinLean      = 0.35f;
+  static constexpr float frostMountainSpikeMaxLean      = 0.85f;
+  static constexpr float frostMountainSpikeHeightBias   = 1.20f;
+
   // DESERT SPIKE (tall rocky spires spawned only inside very wide Desert)
-  static constexpr float desertSpikeCellSize          = 420.0f;
-  static constexpr float desertSpikeSpawnChance       = 0.95f;
+  static constexpr float desertSpikeCellSize          = 720.0f;
+  static constexpr float desertSpikeSpawnChance       = 0.38f;
   static constexpr float desertSpikeMinRadius         = 65.0f;
   static constexpr float desertSpikeMaxRadius         = 105.0f;
   static constexpr float desertSpikeWarpStrength      = 22.0f;
@@ -238,10 +365,62 @@ public:
   static constexpr float desertSpikeMinLean           = 0.05f;
   static constexpr float desertSpikeMaxLean           = 0.28f;
 
+  // DESERT SUB-BIOMES (Canyon, Oasis, Badlands)
+  // One randomized feature per coarse cell, placed only inside desert climate.
+  static constexpr float desertFeatureCellSize        = 720.0f;
+  static constexpr float desertFeatureSpawnChance     = 0.58f;
+  static constexpr float desertFeatureCanyonShare     = 0.28f;
+  static constexpr float desertFeatureOasisShare      = 0.36f;
+  static constexpr float desertFeatureMesaShare       = 0.00f;
+  // Remaining share = Badlands.
+
+  // Canyon carving + natural arches. Moderate terraced depth with gentle
+  // walls and an opening that leads out into nearby lowland.
+  static constexpr int   desertCanyonMinHalfLength    = 104;
+  static constexpr int   desertCanyonMaxHalfLength    = 148;
+  static constexpr int   desertCanyonMinHalfWidth     = 8;
+  static constexpr int   desertCanyonMaxHalfWidth     = 14;
+  static constexpr int   desertCanyonMinWallWidth     = 36;
+  static constexpr int   desertCanyonMaxWallWidth     = 56;
+  static constexpr int   desertCanyonMinTransitionWidth = 28;
+  static constexpr int   desertCanyonMaxTransitionWidth = 46;
+  static constexpr int   desertCanyonMinRimLift       = 4;
+  static constexpr int   desertCanyonMaxRimLift       = 10;
+  static constexpr int   desertCanyonMinFloorY        = 24;
+  static constexpr int   desertCanyonFloorClearance   = 6;
+  static constexpr int   desertCanyonMinCliffHeight   = 22;
+  static constexpr int   desertCanyonMinDepth         = 42;
+  static constexpr int   desertCanyonMaxDepth         = 72;
+
+  // Oasis basins sit on high desert ground at the foot of mountains, with
+  // stepped terrace rings rising from the lake shelf toward the slope.
+  static constexpr float desertOasisMinRadius         = 66.0f;
+  static constexpr float desertOasisMaxRadius         = 92.0f;
+  static constexpr int   desertOasisMinSurfaceY       = 150;
+  static constexpr int   desertOasisMaxSurfaceY       = 330;
+  static constexpr float desertOasisMaxPeaks          = 0.82f;
+  static constexpr int   desertOasisMinDepth          = 2;
+  static constexpr int   desertOasisMaxDepth          = 5;
+
+  // Mesa buttes / Badlands fins. Badlands forms a large mountain massif with
+  // tall ridged fins (keeping the banded badlands silhouette), plus an outer
+  // material skirt blending into neighboring biomes.
+  static constexpr float desertMesaMinRadius          = 92.0f;
+  static constexpr float desertMesaMaxRadius          = 138.0f;
+  static constexpr float desertMesaTransitionWidth    = 30.0f;
+  static constexpr float desertBadlandsMinRadius      = 145.0f;
+  static constexpr float desertBadlandsMaxRadius      = 195.0f;
+  static constexpr float desertBadlandsTransitionWidth = 40.0f;
+  static constexpr float desertBadlandsMinMassifHeight = 55.0f;
+  static constexpr float desertBadlandsMaxMassifHeight = 105.0f;
+  static constexpr float desertBadlandsMinFinHeight    = 80.0f;
+  static constexpr float desertBadlandsMaxFinHeight    = 185.0f;
+
   // CLIMATE
 
-  static inline float temperatureScale = 0.0015f;
-  static inline float humidityScale = 0.0015f;
+  // Mega-scale climate: ~3.3x wider biome regions and much farther biome spacing.
+  static inline float temperatureScale = 0.00045f;
+  static inline float humidityScale = 0.00045f;
 
   // Domain warp untuk climate sampling — membuat garis batas biome bergelombang alami
   static constexpr float climateWarpScale    = 0.0008f;  // frekuensi warp (lebih kecil = warp lebih lebar)
@@ -252,6 +431,8 @@ public:
   static inline float mountainThreshold = 0.74f;
   static constexpr float mountainCoreThreshold = 0.0088f;
 
+  // Keep the original desert climate rules. The mega climate scale above makes
+  // each desert region huge, while these bounds leave room for other biomes.
   static inline float desertTemperature = 0.55f;
   static inline float desertHumidity = 0.45f;
 

@@ -68,6 +68,11 @@ public:
     static float getMask(int worldX, int worldZ);
     static bool isHollow(int worldX, int worldZ);
 
+    // True when a spawned volcanic mountain layout center lies within
+    // maxDist of the given world position. Used by the Frost Mountain cell
+    // roll to keep the two massif variants far apart.
+    static bool hasSpawnedCenterNear(float worldX, float worldZ, float maxDist);
+
     // Apply the volcanic union-of-mountains height on top of the raw continent
     // height. Returns rawHeight unchanged outside the volcanic biome.
     static int applyTerrainHeight(int rawHeight, const VolcanicColumnSample &sample);

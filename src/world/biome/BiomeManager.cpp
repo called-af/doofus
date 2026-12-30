@@ -3,15 +3,21 @@
 #include "../../core/Setting.h"
 #include "desert/DesertBiome.h"
 #include "desert/DesertSpikeBiome.h"
+#include "desert/DesertSubBiomes.h"
 #include "mountain/MountainBiome.h"
+#include "mountain/BiggerMountainBiome.h"
 #include "mountain/VolcanicMountainBiome.h"
+#include "mountain/FrostMountainBiome.h"
 #include "plain/PlainBiome.h"
 #include "cliff/CliffBiome.h"
 #include "hell/HellBiome.h"
 #include "../terrain/HellTerrain.h"
 #include "../terrain/ContinentTerrain.h"
 #include "../terrain/VolcanicMountain.h"
+#include "../terrain/FrostMountain.h"
 #include "../terrain/DesertSpike.h"
+#include "../terrain/DesertTerrain.h"
+#include "../terrain/RockPalette.h"
 #include "../noise/FBMNoise.h"
 
 #include <cmath>
@@ -21,8 +27,14 @@
 static PlainBiome    plain;
 static DesertBiome   desert;
 static DesertSpikeBiome desertSpike;
+static DesertCanyonBiome desertCanyon;
+static DesertOasisBiome desertOasis;
+static DesertMesaBiome desertMesa;
+static DesertBadlandsBiome desertBadlands;
 static MountainBiome mountainRock;
+static BiggerMountainBiome biggerMountain;
 static VolcanicMountainBiome volcanicMountain;
+static FrostMountainBiome frostMountain;
 static CliffBiome    cliff;
 
 // ── Dominant getBiome (untuk info debug, overlay, dsb) ─────────────────────
@@ -53,19 +65,50 @@ Biome* BiomeManager::getBiome(const TerrainSample &terrain, const ClimateSample 
             static_cast<float>(worldX), static_cast<float>(worldZ)) > 0.0f)
         return HellTerrain::getBiome(worldX, worldZ);
 
+    const int continentH = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
     if (y <= Setting::hellCanyonRimY)
     {
+        // The carved desert canyon floor reaches down near the hell rim; keep
+        // its label as Desert Canyon even when the underlying hell canyon is
+        // active at that depth.
+        if (continentH > 0)
+        {
+            const DesertTerrainColumnSample desert =
+                DesertTerrain::sampleColumn(worldX, worldZ);
+            if (desert.active() && desert.type == DesertSubBiome::Canyon)
+                return &desertCanyon;
+        }
         float canyonRatio = HellTerrain::getCanyonDepthRatio(
             static_cast<float>(worldX), static_cast<float>(worldZ));
         if (canyonRatio > 0.12f)
             return HellTerrain::getBiome(worldX, worldZ);
     }
-    if (ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain) > 0 &&
-        VolcanicMountain::getMask(worldX, worldZ) > 0.0f)
+    if (continentH > 0 && VolcanicMountain::getMask(worldX, worldZ) > 0.0f)
         return &volcanicMountain;
-    if (ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain) > 0 &&
-        DesertSpike::getMask(worldX, worldZ) > 0.0f)
+    if (continentH > 0 && FrostMountain::getMask(worldX, worldZ) > 0.0f)
+        return &frostMountain;
+    if (continentH > 0)
+    {
+        const DesertTerrainColumnSample desert = DesertTerrain::sampleColumn(worldX, worldZ);
+        if (desert.active())
+        {
+            switch (desert.type)
+            {
+            case DesertSubBiome::Canyon: return &desertCanyon;
+            case DesertSubBiome::Oasis: return &desertOasis;
+            case DesertSubBiome::Mesa: return &desertMesa;
+            case DesertSubBiome::Badlands: return &desertBadlands;
+            default: break;
+            }
+        }
+    }
+    if (continentH > 0 && DesertSpike::getMask(worldX, worldZ) > 0.0f)
         return &desertSpike;
+    // Sub-biome "Bigger Mountain": lebih besar dari Mountain biasa, jarang
+    // muncul (hanya puncak di atas snowline). Gemuk & tinggi, puncaknya salju
+    // / es, dan lembah antar punggungan puncak membeku jadi es.
+    if (continentH >= RockPalette::kSnowMinTopY)
+        return &biggerMountain;
     return getBiome(terrain, climate);
 }
 
@@ -205,4 +248,16 @@ BlockType BiomeManager::blendedMiddleBlock(const BiomeBlend &blend, int worldX, 
 {
     Biome* b = pickBiome(blend, worldX, worldZ);
     return b ? b->getMiddleBlock() : BlockType::Dirt;
+}
+
+BiomeFamily BiomeManager::blendFamily(const BiomeBlend &blend)
+{
+    if (blend.count <= 0)
+        return BiomeFamily::Plains;
+    Biome* dominant = blend.biomes[0]; // weights sudah terurut menurun
+    if (dominant == &desert)
+        return BiomeFamily::Desert;
+    if (dominant == &mountainRock)
+        return BiomeFamily::Mountain;
+    return BiomeFamily::Plains;
 }

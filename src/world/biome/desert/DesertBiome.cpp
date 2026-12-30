@@ -7,7 +7,7 @@ BlockType DesertBiome::getTopBlock()
 
 BlockType DesertBiome::getMiddleBlock()
 {
-    return BlockType::Sand;
+    return BlockType::Sandstone;
 }
 
 BlockType DesertBiome::getBottomBlock()

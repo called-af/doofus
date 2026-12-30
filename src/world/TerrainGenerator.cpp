@@ -2,7 +2,9 @@
 
 #include "biome/BiomeManager.h"
 #include "climate/ClimateSampler.h"
+#include "terrain/RockPalette.h"
 #include "terrain/TerrainSampler.h"
+#include "vegetation/PlainsVegetation.h"
 #include "noise/FBMNoise.h"
 #include "../core/Setting.h"
 
@@ -43,13 +45,25 @@ TerrainGenerator::buildColumnCache(const Chunk &chunk)
             // ClimateSampler sudah include domain warp di dalamnya
             const ClimateSample climate = ClimateSampler::sample(worldX, worldZ);
             c.biomeBlend = BiomeManager::getBlend(c.terrain, climate, c.pDepth);
+            c.family = BiomeManager::blendFamily(c.biomeBlend);
+            c.rockPatch = RockPalette::bodyPatch(worldX, worldZ);
 
             // Volcanic Mountain overlay (rolls + layout are cached per cell).
             c.volcanic = VolcanicMountain::sampleColumn(worldX, worldZ);
 
-            // Desert Spike overlay (only when not volcanic).
-            if (c.volcanic.mask <= 0.0f && c.isIsland)
-                c.desertSpike = DesertSpike::sampleColumn(worldX, worldZ);
+            // Frost Mountain overlay — never overlaps a volcanic column.
+            if (c.volcanic.mask <= 0.0f)
+                c.frost = FrostMountain::sampleColumn(worldX, worldZ);
+
+            // Desert sub-biome overlay (canyon / oasis / mesa / badlands) and
+            // the existing Desert Spike overlay. A desert sub-biome feature
+            // owns its footprint; Desert Spike fills the remaining desert.
+            if (c.volcanic.mask <= 0.0f && c.frost.mask <= 0.0f && c.isIsland)
+            {
+                c.desertTerrain = DesertTerrain::sampleColumn(worldX, worldZ);
+                if (!c.desertTerrain.active())
+                    c.desertSpike = DesertSpike::sampleColumn(worldX, worldZ);
+            }
         }
     }
 
@@ -71,6 +85,7 @@ void TerrainGenerator::generate(Chunk &chunk)
     generateBaseTerrain(chunk, cache);
     generateSurface(chunk, cache);
     generateCaves(chunk, cache);
+    PlainsVegetation::generateChunk(chunk);
 }
 
 int TerrainGenerator::sampleHellFloorAt(int worldX, int worldZ)
@@ -94,6 +109,7 @@ int TerrainGenerator::sampleContinentBodyBottomAt(int worldX, int worldZ)
 int TerrainGenerator::sampleHeightAt(int worldX, int worldZ)
 {
     const VolcanicColumnSample volcanic = VolcanicMountain::sampleColumn(worldX, worldZ);
+    const FrostColumnSample frost = FrostMountain::sampleColumn(worldX, worldZ);
     const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
     const int rawContinentH = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
     if (rawContinentH > 0)
@@ -109,13 +125,26 @@ int TerrainGenerator::sampleHeightAt(int worldX, int worldZ)
         const int volcanicH = VolcanicMountain::applyTerrainHeight(rawContinentH, volcanic);
         int topH = volcanic.hasSpikes() ? std::max(volcanicH, volcanic.highestSpikeTop())
                                         : volcanicH;
-        if (volcanic.mask <= 0.0f)
+        if (volcanic.mask <= 0.0f && frost.mask > 0.0f)
         {
-            const DesertSpikeColumnSample desertSpike = DesertSpike::sampleColumn(worldX, worldZ);
-            if (desertSpike.mask > 0.0f)
-                topH = std::max(topH, DesertSpike::applyTerrainHeight(rawContinentH, desertSpike));
-            if (desertSpike.hasSpikes())
-                topH = std::max(topH, desertSpike.highestSpikeTop());
+            const int frostH = FrostMountain::applyTerrainHeight(rawContinentH, frost);
+            topH = frost.hasSpikes() ? std::max(frostH, frost.highestSpikeTop()) : frostH;
+        }
+        else if (volcanic.mask <= 0.0f)
+        {
+            const DesertTerrainColumnSample desert = DesertTerrain::sampleColumn(worldX, worldZ);
+            if (desert.active())
+            {
+                topH = DesertTerrain::applyTerrainHeight(rawContinentH, desert);
+            }
+            else
+            {
+                const DesertSpikeColumnSample desertSpike = DesertSpike::sampleColumn(worldX, worldZ);
+                if (desertSpike.mask > 0.0f)
+                    topH = std::max(topH, DesertSpike::applyTerrainHeight(rawContinentH, desertSpike));
+                if (desertSpike.hasSpikes())
+                    topH = std::max(topH, desertSpike.highestSpikeTop());
+            }
         }
         return topH;
     }
@@ -130,6 +159,9 @@ BlockType TerrainGenerator::sampleBlockAt(int worldX, int worldZ, int y)
     const VolcanicColumnSample volcanic = VolcanicMountain::sampleColumn(worldX, worldZ);
     if (const VolcanicSpikeSpan *span = volcanic.spikeSpanAt(y))
         return VolcanicMountain::sampleSpikeBlock(worldX, worldZ, y, span->topY);
+    const FrostColumnSample frost = FrostMountain::sampleColumn(worldX, worldZ);
+    if (const FrostSpikeSpan *frostSpan = frost.spikeSpanAt(y))
+        return FrostMountain::sampleSpikeBlock(worldX, worldZ, y, *frostSpan);
 
     const int baseFloorY = sampleHellFloorAt(worldX, worldZ);
     if (volcanic.hasStomach)
@@ -171,25 +203,74 @@ BlockType TerrainGenerator::sampleBlockAt(int worldX, int worldZ, int y)
         }
     }
 
-    if (volcanic.mask <= 0.0f && y > baseFloorY)
+    if (volcanic.mask <= 0.0f && frost.mask > 0.0f && y > baseFloorY)
     {
-        const DesertSpikeColumnSample desertSpike = DesertSpike::sampleColumn(worldX, worldZ);
-        if (const DesertSpikeSpan *dSpan = desertSpike.spikeSpanAt(y))
-            return DesertSpike::sampleSpikeBlock(worldX, worldZ, y, dSpan->bottomY, dSpan->topY);
-        if (desertSpike.mask > 0.0f)
+        const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
+        const int rawTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
+        if (rawTop > 0)
+        {
+            const int frostTop = FrostMountain::applyTerrainHeight(rawTop, frost);
+            if (y > frostTop)
+                return BlockType::Air;
+            if (y == frostTop)
+                return FrostMountain::sampleSurfaceBlock(
+                    worldX, worldZ, frostTop,
+                    frost.mask, frost.cirqueMask, frost.lakeMask, frost.canyonMask);
+            if (y >= frostTop - 3)
+                return FrostMountain::sampleVeneerBlock(
+                    worldX, worldZ, y, frostTop,
+                    frost.mask, frost.cirqueMask, frost.lakeMask, frost.canyonMask);
+            return FrostMountain::sampleBodyBlock(
+                worldX, worldZ, y, frostTop, frost.mask, frost.cirqueMask, frost.canyonMask);
+        }
+    }
+    else if (volcanic.mask <= 0.0f && y > baseFloorY)
+    {
+        const DesertTerrainColumnSample desert = DesertTerrain::sampleColumn(worldX, worldZ);
+        if (desert.active())
         {
             const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
             const int rawTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
             if (rawTop > 0)
             {
-                const int dTop = DesertSpike::applyTerrainHeight(rawTop, desertSpike);
-                if (y > dTop)
+                if (y > desert.highestSolidTop())
                     return BlockType::Air;
-                if (y <= rawTop &&
-                    !ContinentTerrain::isSolidAt(worldX, worldZ, y, terrain, baseFloorY))
-                    return BlockType::Air;
-                return DesertSpike::sampleBodyBlock(worldX, worldZ, y, dTop,
-                                                    desertSpike.mask, desertSpike.rockMask);
+                const float raw = (terrain.plateau - Setting::plateauThreshold) /
+                                  (1.0f - Setting::plateauThreshold);
+                const float pRaw = std::clamp(raw, 0.0f, 1.0f);
+                const float pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
+                int bodyBottom = std::max(
+                    ContinentTerrain::minBodyBottomY(baseFloorY),
+                    ContinentTerrain::estimateBodyBottom(rawTop, pDepth, worldX, worldZ));
+                // Carry extra body rock just below any carved oasis/canyon
+                // floor so thin-rim lowlands keep a solid underside.
+                if (desert.groundTop - 2 < bodyBottom)
+                    bodyBottom = std::max(baseFloorY + 1, desert.groundTop - 2);
+                if (y >= bodyBottom)
+                    return DesertTerrain::sampleBlockAt(worldX, worldZ, y, desert);
+            }
+        }
+        else
+        {
+            const DesertSpikeColumnSample desertSpike = DesertSpike::sampleColumn(worldX, worldZ);
+            if (const DesertSpikeSpan *dSpan = desertSpike.spikeSpanAt(y))
+                return DesertSpike::sampleSpikeBlock(worldX, worldZ, y, dSpan->bottomY, dSpan->topY);
+            if (desertSpike.mask > 0.0f)
+            {
+                const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
+                const int rawTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
+                if (rawTop > 0)
+                {
+                    const int dTop = DesertSpike::applyTerrainHeight(rawTop, desertSpike);
+                    if (y > dTop)
+                        return BlockType::Air;
+                    if (y <= rawTop &&
+                        !ContinentTerrain::isSolidAt(worldX, worldZ, y, terrain, baseFloorY))
+                        return BlockType::Air;
+                    return DesertSpike::sampleBodyBlock(worldX, worldZ, y, dTop,
+                                                        desertSpike.mask, desertSpike.rockMask,
+                                                        desertSpike.transition);
+                }
             }
         }
     }
@@ -209,6 +290,13 @@ BlockType TerrainGenerator::sampleBlockAt(int worldX, int worldZ, int y)
     const float pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
 
     const BiomeBlend blend = BiomeManager::getBlend(terrain, climate, pDepth);
+    const BiomeFamily family = BiomeManager::blendFamily(blend);
+    const float patch = RockPalette::bodyPatch(worldX, worldZ);
+    const int topY = sampleHeightAt(worldX, worldZ);
+    if (family == BiomeFamily::Mountain)
+        return RockPalette::mountainTopBlock(worldX, worldZ, y, topY, patch);
+    if (family == BiomeFamily::Plains)
+        return RockPalette::plainsExposedTopBlock(worldX, worldZ);
     return BiomeManager::blendedTopBlock(blend, worldX, worldZ);
 }
 
@@ -233,6 +321,15 @@ TerrainGenerator::sampleColumnAt(int worldX, int worldZ)
     col.volcanicSpikeSpanCount = volcanic.spikeSpanCount;
     for (int i = 0; i < volcanic.spikeSpanCount; ++i)
         col.volcanicSpikeSpans[i] = volcanic.spikeSpans[i];
+
+    // Frost Mountain overlay — mutually exclusive with a volcanic column.
+    const FrostColumnSample frost = FrostMountain::sampleColumn(worldX, worldZ);
+    col.frostMask = frost.mask;
+    col.frost = frost.mask > 0.0f;
+    col.frostSpike = frost.hasSpikes();
+    col.frostSpikeSpanCount = frost.spikeSpanCount;
+    for (int i = 0; i < frost.spikeSpanCount; ++i)
+        col.frostSpikeSpans[i] = frost.spikeSpans[i];
 
     const float raw = (terrain.plateau - Setting::plateauThreshold) /
                       (1.0f - Setting::plateauThreshold);
@@ -263,27 +360,52 @@ TerrainGenerator::sampleColumnAt(int worldX, int worldZ)
         return blend;
     };
 
+    // Family-aware top block (snow cap / gradasi batu gunung / bongkah plains)
+    auto familyTop = [&](int surfaceY) -> BlockType
+    {
+        const BiomeBlend &b = getBlend();
+        const BiomeFamily family = BiomeManager::blendFamily(b);
+        const float patch = RockPalette::bodyPatch(worldX, worldZ);
+        if (family == BiomeFamily::Mountain)
+            return RockPalette::mountainTopBlock(worldX, worldZ, surfaceY, surfaceY, patch);
+        if (family == BiomeFamily::Plains)
+            return RockPalette::plainsExposedTopBlock(worldX, worldZ);
+        return BiomeManager::blendedTopBlock(b, worldX, worldZ);
+    };
+
     const bool pillarBiome =
         HellTerrain::getPillarBiomeMask(static_cast<float>(worldX), static_cast<float>(worldZ)) > 0.0f;
     col.hellSurface = (pillarBiome || col.floorH <= Setting::hellCanyonRimY)
                           ? HellTerrain::sampleBlock(worldX, worldZ, col.floorH)
-                          : BiomeManager::blendedTopBlock(getBlend(), worldX, worldZ);
+                          : familyTop(col.floorH);
 
     const int rawContTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
     DesertSpikeColumnSample desertSpike{};
-    if (rawContTop > 0 && volcanic.mask <= 0.0f)
+    DesertTerrainColumnSample desertTerrain{};
+    if (rawContTop > 0 && volcanic.mask <= 0.0f && frost.mask <= 0.0f)
     {
-        desertSpike = DesertSpike::sampleColumn(worldX, worldZ);
-        col.desertSpike = desertSpike.hasSpikes();
-        col.desertSpikeSpanCount = desertSpike.spikeSpanCount;
-        for (int i = 0; i < desertSpike.spikeSpanCount; ++i)
-            col.desertSpikeSpans[i] = desertSpike.spikeSpans[i];
+        desertTerrain = DesertTerrain::sampleColumn(worldX, worldZ);
+        if (!desertTerrain.active())
+        {
+            desertSpike = DesertSpike::sampleColumn(worldX, worldZ);
+            col.desertSpike = desertSpike.hasSpikes();
+            col.desertSpikeSpanCount = desertSpike.spikeSpanCount;
+            for (int i = 0; i < desertSpike.spikeSpanCount; ++i)
+                col.desertSpikeSpans[i] = desertSpike.spikeSpans[i];
+        }
     }
+    col.desertTerrain = desertTerrain;
 
     col.contTop = (rawContTop > 0)
         ? (volcanic.mask > 0.0f
             ? VolcanicMountain::applyTerrainHeight(rawContTop, volcanic)
-            : DesertSpike::applyTerrainHeight(rawContTop, desertSpike))
+            : (frost.mask > 0.0f
+                ? FrostMountain::applyTerrainHeight(rawContTop, frost)
+                : (desertSpike.mask > 0.0f
+                    ? DesertSpike::applyTerrainHeight(rawContTop, desertSpike)
+                    : (desertTerrain.active()
+                        ? DesertTerrain::applyTerrainHeight(rawContTop, desertTerrain)
+                        : rawContTop))))
         : 0;
     if (col.contTop > 0 && !volcanic.hollow)
     {
@@ -293,17 +415,27 @@ TerrainGenerator::sampleColumnAt(int worldX, int worldZ)
         col.contBot = std::max(ContinentTerrain::minBodyBottomY(col.floorH),
                                ContinentTerrain::estimateBodyBottom(rawContTop, col.pDepth,
                                                                     worldX, worldZ));
+        if (desertTerrain.active() && desertTerrain.groundTop - 2 < col.contBot)
+            col.contBot = std::max(col.floorH + 1, desertTerrain.groundTop - 2);
         if (col.contTop >= col.contBot)
         {
             if (volcanic.mask > 0.0f)
                 col.contSurface = VolcanicMountain::sampleBodyBlock(
                     worldX, worldZ, col.contTop, volcanic.mask);
+            else if (frost.mask > 0.0f)
+                col.contSurface = FrostMountain::sampleSurfaceBlock(
+                    worldX, worldZ, col.contTop,
+                    frost.mask, frost.cirqueMask, frost.lakeMask);
             else if (desertSpike.mask > 0.0f)
                 col.contSurface = DesertSpike::sampleBodyBlock(
                     worldX, worldZ, col.contTop, col.contTop,
-                    desertSpike.mask, desertSpike.rockMask);
+                    desertSpike.mask, desertSpike.rockMask,
+                    desertSpike.transition);
+            else if (desertTerrain.active())
+                col.contSurface = DesertTerrain::sampleBlockAt(
+                    worldX, worldZ, col.contTop, desertTerrain);
             else
-                col.contSurface = BiomeManager::blendedTopBlock(getBlend(), worldX, worldZ);
+                col.contSurface = familyTop(col.contTop);
         }
     }
     else if (volcanic.hollow)
@@ -327,6 +459,9 @@ bool TerrainGenerator::isSolidAt(int worldX, int worldZ, int y)
 
     const VolcanicColumnSample volcanic = VolcanicMountain::sampleColumn(worldX, worldZ);
     if (volcanic.hasSpikeAt(y))
+        return true;
+    const FrostColumnSample frost = FrostMountain::sampleColumn(worldX, worldZ);
+    if (frost.hasSpikeAt(y))
         return true;
     if (volcanic.hasStomach)
     {
@@ -352,21 +487,57 @@ bool TerrainGenerator::isSolidAt(int worldX, int worldZ, int y)
                 return true;
         }
     }
+    else if (frost.mask > 0.0f)
+    {
+        const int rawTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
+        if (rawTop > 0)
+        {
+            const int frostTop = FrostMountain::applyTerrainHeight(rawTop, frost);
+            if (y > frostTop)
+                return false;
+            if (y > rawTop)
+                return true;
+        }
+    }
     else
     {
-        const DesertSpikeColumnSample desertSpike = DesertSpike::sampleColumn(worldX, worldZ);
-        if (desertSpike.hasSpikeAt(y))
-            return true;
-        if (desertSpike.mask > 0.0f)
+        const DesertTerrainColumnSample desert = DesertTerrain::sampleColumn(worldX, worldZ);
+        if (desert.active())
         {
+            if (y > desert.highestSolidTop())
+                return false;
             const int rawTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
             if (rawTop > 0)
             {
-                const int dTop = DesertSpike::applyTerrainHeight(rawTop, desertSpike);
-                if (y > dTop)
-                    return false;
-                if (y > rawTop)
-                    return true;
+                const float raw = (terrain.plateau - Setting::plateauThreshold) /
+                                  (1.0f - Setting::plateauThreshold);
+                const float pRaw = std::clamp(raw, 0.0f, 1.0f);
+                const float pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
+                int bodyBottom = std::max(
+                    ContinentTerrain::minBodyBottomY(baseFloorY),
+                    ContinentTerrain::estimateBodyBottom(rawTop, pDepth, worldX, worldZ));
+                if (desert.groundTop - 2 < bodyBottom)
+                    bodyBottom = std::max(baseFloorY + 1, desert.groundTop - 2);
+                if (y >= bodyBottom)
+                    return DesertTerrain::sampleBlockAt(worldX, worldZ, y, desert) != BlockType::Air;
+            }
+        }
+        else
+        {
+            const DesertSpikeColumnSample desertSpike = DesertSpike::sampleColumn(worldX, worldZ);
+            if (desertSpike.hasSpikeAt(y))
+                return true;
+            if (desertSpike.mask > 0.0f)
+            {
+                const int rawTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
+                if (rawTop > 0)
+                {
+                    const int dTop = DesertSpike::applyTerrainHeight(rawTop, desertSpike);
+                    if (y > dTop)
+                        return false;
+                    if (y > rawTop)
+                        return true;
+                }
             }
         }
     }
@@ -444,9 +615,91 @@ void TerrainGenerator::generateBaseTerrain(Chunk &chunk, const ColumnGrid &cache
                             {
                                 chunk.blocks[x][y][z] = DesertSpike::sampleBodyBlock(
                                     worldX, worldZ, y, topY,
-                                    col.desertSpike.mask, col.desertSpike.rockMask);
+                                    col.desertSpike.mask, col.desertSpike.rockMask,
+                                    col.desertSpike.transition);
                             }
                         }
+                    }
+                }
+                else if (col.frost.mask > 0.0f)
+                {
+                    // Raise the frost column with the union-of-mountains height
+                    // field, then dress the whole column with the layered
+                    // snow/ice/rock gradient (rough dithered banding).
+                    const int rawTop = chunk.heightMap[x][z];
+                    if (rawTop > baseFloorY)
+                    {
+                        const int frostTop = FrostMountain::applyTerrainHeight(
+                            rawTop, col.frost);
+                        if (frostTop > rawTop)
+                        {
+                            for (int y = rawTop + 1; y <= frostTop; ++y)
+                                chunk.blocks[x][y][z] = BlockType::Stone;
+                            chunk.heightMap[x][z] = frostTop;
+                        }
+
+                        const int topY = std::min(Chunk::HEIGHT - 1, chunk.heightMap[x][z]);
+                        for (int y = baseFloorY + 1; y <= topY; ++y)
+                        {
+                            if (chunk.blocks[x][y][z] == BlockType::Stone)
+                            {
+                                chunk.blocks[x][y][z] = FrostMountain::sampleBodyBlock(
+                                    worldX, worldZ, y, topY,
+                                    col.frost.mask, col.frost.cirqueMask);
+                            }
+                        }
+
+                        // Surface block + 3-block veneer (frozen lake / snow cap /
+                        // frost-stone under rock tops), matching the normal pass.
+                        chunk.blocks[x][topY][z] = FrostMountain::sampleSurfaceBlock(
+                            worldX, worldZ, topY,
+                            col.frost.mask, col.frost.cirqueMask, col.frost.lakeMask);
+                        const int veneerLo = std::max(baseFloorY + 1, topY - 3);
+                        for (int y = topY - 1; y >= veneerLo; --y)
+                        {
+                            chunk.blocks[x][y][z] = FrostMountain::sampleVeneerBlock(
+                                worldX, worldZ, y, topY,
+                                col.frost.mask, col.frost.cirqueMask, col.frost.lakeMask);
+                        }
+                    }
+                }
+                else if (col.desertTerrain.active())
+                {
+                    const int rawTop = chunk.heightMap[x][z];
+                    if (rawTop > baseFloorY)
+                    {
+                        const DesertTerrainColumnSample &desert = col.desertTerrain;
+                        int bodyBottom = std::max(
+                            ContinentTerrain::minBodyBottomY(baseFloorY),
+                            ContinentTerrain::estimateBodyBottom(rawTop, col.pDepth, worldX, worldZ));
+                        if (desert.groundTop - 2 < bodyBottom)
+                            bodyBottom = std::max(baseFloorY + 1, desert.groundTop - 2);
+                        const int newTop = std::clamp(desert.highestSolidTop(), 1, Chunk::HEIGHT - 2);
+                        const int topLimit = std::min(Chunk::HEIGHT - 1,
+                                                      std::max(rawTop, newTop));
+                        for (int y = bodyBottom; y <= topLimit; ++y)
+                        {
+                            if (y <= desert.groundTop)
+                            {
+                                chunk.blocks[x][y][z] = DesertTerrain::sampleGroundBlock(
+                                    worldX, worldZ, y, desert);
+                            }
+                            else if (desert.waterTop > desert.groundTop &&
+                                     y <= desert.waterTop)
+                            {
+                                chunk.blocks[x][y][z] = BlockType::Water;
+                            }
+                            else if (desert.bridgeSpanAt(y))
+                            {
+                                chunk.blocks[x][y][z] = DesertTerrain::sampleBridgeBlock(
+                                    worldX, worldZ, y, desert);
+                            }
+                            else
+                            {
+                                chunk.blocks[x][y][z] = BlockType::Air;
+                            }
+                        }
+                        chunk.heightMap[x][z] = newTop;
                     }
                 }
             }
@@ -462,6 +715,8 @@ void TerrainGenerator::generateBaseTerrain(Chunk &chunk, const ColumnGrid &cache
                     chunk.blocks[x][y][z] = DesertSpike::sampleSpikeBlock(
                         worldX, worldZ, y, spikeBottom, spikeTop);
                 }
+                if (spikeTop >= spikeBottom && spikeTop > chunk.heightMap[x][z])
+                    chunk.heightMap[x][z] = spikeTop;
             }
 
             // Subterranean volcanic stomach chamber: solid basin + lava/crust floor
@@ -498,6 +753,24 @@ void TerrainGenerator::generateBaseTerrain(Chunk &chunk, const ColumnGrid &cache
                     chunk.blocks[x][y][z] = VolcanicMountain::sampleSpikeBlock(
                         worldX, worldZ, y, span.topY);
                 }
+                if (spikeTop >= spikeBottom && spikeTop > chunk.heightMap[x][z])
+                    chunk.heightMap[x][z] = spikeTop;
+            }
+
+            // Frost Mountain ice spikes (cirque cluster, seracs, hanging
+            // icicles and foreground framing spires).
+            for (int i = 0; i < col.frost.spikeSpanCount; ++i)
+            {
+                const FrostSpikeSpan &span = col.frost.spikeSpans[i];
+                const int spikeBottom = std::max(baseFloorY + 1, span.bottomY);
+                const int spikeTop = std::min(Chunk::HEIGHT - 1, span.topY);
+                for (int y = spikeBottom; y <= spikeTop; ++y)
+                {
+                    chunk.blocks[x][y][z] = FrostMountain::sampleSpikeBlock(
+                        worldX, worldZ, y, span);
+                }
+                if (spikeTop >= spikeBottom && spikeTop > chunk.heightMap[x][z])
+                    chunk.heightMap[x][z] = spikeTop;
             }
 
         }
@@ -525,13 +798,24 @@ void TerrainGenerator::generateSurface(Chunk &chunk, const ColumnGrid &cache)
             // base pass (hell-rock body, stone transition and rock spikes).
             if (col.volcanic.mask > 0.0f || col.volcanic.hasSpikes())
                 continue;
+            // Frost Mountain columns are likewise fully materialized by the
+            // base pass (layered snow/ice body, frozen lake and ice spikes).
+            if (col.frost.mask > 0.0f || col.frost.hasSpikes())
+                continue;
             if (col.desertSpike.mask > 0.0f || col.desertSpike.hasSpikes())
+                continue;
+
+            // Desert Canyon / Oasis / Mesa / Badlands materials are written by
+            // the base pass, so skip the normal biome surface over them.
+            if (col.desertTerrain.active())
                 continue;
 
             // Blend sudah di-cache di buildColumnCache — tidak perlu hitung ulang
             const BiomeBlend &blend = col.biomeBlend;
 
             int layerDepth = 0;
+            int topSurfaceY = -1;
+            int bodyTopY = -1;
 
             for (int y = Chunk::HEIGHT - 1; y >= 0; --y)
             {
@@ -558,14 +842,49 @@ void TerrainGenerator::generateSurface(Chunk &chunk, const ColumnGrid &cache)
                 {
                     if (airAbove)
                     {
-                        chunk.blocks[x][y][z] = BiomeManager::blendedTopBlock(blend, worldX, worldZ);
+                        topSurfaceY = y;
+                        chunk.blocks[x][y][z] =
+                            (col.family == BiomeFamily::Mountain)
+                                ? RockPalette::mountainTopBlock(worldX, worldZ, y, y, col.rockPatch)
+                                : ((col.family == BiomeFamily::Plains)
+                                       ? RockPalette::plainsExposedTopBlock(worldX, worldZ)
+                                       : BiomeManager::blendedTopBlock(blend, worldX, worldZ));
                         layerDepth = 3;
                     }
                     else if (layerDepth > 0)
                     {
-                        chunk.blocks[x][y][z] = BiomeManager::blendedMiddleBlock(blend, worldX, worldZ);
-                        --layerDepth;
+                        const int veneerTopY = (topSurfaceY > 0) ? topSurfaceY : y + 1;
+                        chunk.blocks[x][y][z] =
+                            (col.family == BiomeFamily::Mountain)
+                                ? RockPalette::mountainMiddleBlock(worldX, worldZ, y, veneerTopY, col.rockPatch)
+                                : ((col.family == BiomeFamily::Plains)
+                                       ? RockPalette::plainsMiddleBlock(worldX, worldZ, y)
+                                       : BiomeManager::blendedMiddleBlock(blend, worldX, worldZ));
+                        if (--layerDepth == 0)
+                            bodyTopY = y - 1;
                     }
+                }
+            }
+
+            // Body pass — gradasi batuan kasar di bawah lapisan permukaan.
+            // Band Y + dither per blok membuat perpindahan material terbaca
+            // sebagai gradasi berlapis yang kasar, bukan garis rata sempurna.
+            if (topSurfaceY > 0 && bodyTopY < 0)
+                bodyTopY = topSurfaceY - 4;
+            if (bodyTopY > 0)
+            {
+                const int colTop = (topSurfaceY > 0) ? topSurfaceY : bodyTopY + 4;
+                const int bodyBottom = std::max(1, bodyTopY - 72);
+                for (int y = std::min(bodyTopY, Chunk::HEIGHT - 1); y >= bodyBottom; --y)
+                {
+                    if (chunk.blocks[x][y][z] != BlockType::Stone)
+                        continue;
+                    chunk.blocks[x][y][z] =
+                        (col.family == BiomeFamily::Mountain)
+                            ? RockPalette::mountainBodyBlock(worldX, worldZ, y, colTop, col.rockPatch)
+                            : ((col.family == BiomeFamily::Desert)
+                                   ? RockPalette::desertBodyBlock(worldX, worldZ, y, colTop, col.rockPatch)
+                                   : RockPalette::plainsBodyBlock(worldX, worldZ, y, colTop, col.rockPatch));
                 }
             }
         }
@@ -574,6 +893,36 @@ void TerrainGenerator::generateSurface(Chunk &chunk, const ColumnGrid &cache)
 
 void TerrainGenerator::generateCaves(Chunk &chunk, const ColumnGrid &cache)
 {
+    // Batuan palet baru tetap bisa dihuni gua — perlakukan seperti Stone.
+    auto isCarvableRock = [](BlockType t) -> bool
+    {
+        switch (t)
+        {
+        case BlockType::Stone:
+        case BlockType::Granite:
+        case BlockType::MossyStone:
+        case BlockType::Clay:
+        case BlockType::Schist:
+        case BlockType::Gneiss:
+        case BlockType::SummitMarble:
+        case BlockType::BandedSandstone:
+        case BlockType::Siltstone:
+        case BlockType::Gypsum:
+        case BlockType::Laterite:
+        case BlockType::Travertine:
+        case BlockType::OasisMarble:
+        case BlockType::Snow:
+        case BlockType::Ice:
+        case BlockType::FrostStone:
+        case BlockType::Scoria:
+        case BlockType::SulfurStone:
+        case BlockType::SmolderRock:
+            return true;
+        default:
+            return false;
+        }
+    };
+
     for (int x = 0; x < Chunk::SIZE; ++x)
     {
         for (int z = 0; z < Chunk::SIZE; ++z)
@@ -586,7 +935,11 @@ void TerrainGenerator::generateCaves(Chunk &chunk, const ColumnGrid &cache)
                 continue;
             if (col.volcanic.hollow || col.volcanic.mask > 0.0f || col.volcanic.hasSpikes())
                 continue;
+            if (col.frost.mask > 0.0f || col.frost.hasSpikes())
+                continue;
             if (col.desertSpike.mask > 0.0f || col.desertSpike.hasSpikes())
+                continue;
+            if (col.desertTerrain.active())
                 continue;
 
             const int surfaceH = chunk.heightMap[x][z];
@@ -613,9 +966,9 @@ void TerrainGenerator::generateCaves(Chunk &chunk, const ColumnGrid &cache)
                 if (chunk.blocks[x][y][z] == BlockType::Air)
                     continue;
                 const bool hasNeighborStone =
-                    (y > 0 && chunk.blocks[x][y - 1][z] == BlockType::Stone) ||
+                    (y > 0 && isCarvableRock(chunk.blocks[x][y - 1][z])) ||
                     (y < Chunk::HEIGHT - 1 &&
-                     chunk.blocks[x][y + 1][z] == BlockType::Stone);
+                     isCarvableRock(chunk.blocks[x][y + 1][z]));
                 if (!hasNeighborStone)
                     continue;
 

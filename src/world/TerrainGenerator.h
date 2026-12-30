@@ -5,7 +5,9 @@
 #include "terrain/HellTerrain.h"
 #include "terrain/ContinentTerrain.h"
 #include "terrain/VolcanicMountain.h"
+#include "terrain/FrostMountain.h"
 #include "terrain/DesertSpike.h"
+#include "terrain/DesertTerrain.h"
 #include "biome/BiomeManager.h"
 
 #include <array>
@@ -37,10 +39,20 @@ struct TerrainColumnSample
     int   volcanicSpikeSpanCount = 0;
     VolcanicSpikeSpan volcanicSpikeSpans[kMaxVolcanicSpikeSpans];
 
+    // Frost Mountain overlays on the continent tier.
+    float frostMask = 0.0f;
+    bool  frost = false;         // mask > 0 (snow/ice / transition material)
+    bool  frostSpike = false;    // has one or more ice spike spans
+    int   frostSpikeSpanCount = 0;
+    FrostSpikeSpan frostSpikeSpans[kMaxFrostSpikeSpans];
+
     // Desert Spike overlays on wide desert continent areas.
     bool  desertSpike = false;
     int   desertSpikeSpanCount = 0;
     DesertSpikeSpan desertSpikeSpans[kMaxDesertSpikeSpans];
+
+    // Desert sub-biome overlay (Canyon / Oasis / Mesa / Badlands).
+    DesertTerrainColumnSample desertTerrain;
 };
 
 struct ColumnCache
@@ -60,11 +72,22 @@ struct ColumnCache
     // Volcanic Mountain overlay (hell-rock peak, central hole, inward spikes)
     VolcanicColumnSample volcanic;
 
+    // Frost Mountain overlay (snow/ice blunt massif, cirque, ice spikes)
+    FrostColumnSample frost;
+
     // Desert Spike overlay (tall rocky spires & boulders inside wide desert)
     DesertSpikeColumnSample desertSpike;
 
-    // Biome blend — cached per kolom, tidak perlu hitung ulang per Y layer
+    // Desert sub-biome overlay (canyon carving, oasis lakes, mesa/badlands)
+    DesertTerrainColumnSample desertTerrain;
+
+    // Biome blend — dihitung sekali, dipakai ulang di generateSurface
+    // ClimateSampler sudah include domain warp di dalamnya
     BiomeBlend biomeBlend;
+
+    // Family dominan + patch palet batuan untuk penempatan gradasi kasar
+    BiomeFamily family = BiomeFamily::Plains;
+    float rockPatch = 0.5f;
 };
 
 class TerrainGenerator

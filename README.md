@@ -129,6 +129,32 @@ external/
 | Underground | Dirt      |
 | Deep        | Stone     |
 
+### Block Palette — Batuan per Biome
+
+| Biome | Block (enum) | Nama | Tekstur (layer atlas) |
+|-------|--------------|------|------------------------|
+| Plains | `MossyStone` | Batu Lumut | `mossy_stone.png` (21) |
+| Plains | `Granite` | Granit | `granite.png` (22) |
+| Plains | `Clay` | Lempung | `clay.png` (23) |
+| Desert | `Siltstone` | Batu Lanau | `siltstone.png` (24) |
+| Desert | `Gypsum` | Gipsum | `gypsum.png` (25) |
+| Desert | `Laterite` | Laterit | `laterite.png` (26) |
+| Hell / Volkanik | `Scoria` | Skoria | `scoria.png` (27) |
+| Hell / Volkanik | `SulfurStone` | Batu Belerang | `sulfur_stone.png` (28) |
+| Hell / Volkanik | `SmolderRock` | Batu Membara | `smolder_rock.png` (29) |
+| Snow | `Snow` | Salju | `snow.png` (30) |
+| Snow | `Ice` | Es | `ice.png` (31) |
+| Snow | `FrostStone` | Batu Beku | `frost_stone.png` (32) |
+| Desert Terrace / Oasis | `Travertine` | Travertin | `travertine.png` (33) |
+| Desert Terrace | `BandedSandstone` | Batupasir Berlapis | `banded_sandstone.png` (34) |
+| Desert Oasis | `OasisMarble` | Marmer Oasis | `oasis_marble.png` (35) |
+| Mountain (lereng bawah) | `Schist` | Batu Sekis | `schist.png` (36) |
+| Mountain (lereng tengah) | `Gneiss` | Gneiss | `gneiss.png` (37) |
+| Mountain (puncak) | `SummitMarble` | Marmer Puncak | `summit_marble.png` (38) |
+
+Semua tekstur 16×16 RGBA pixel-art, terdaftar di `BlockType.h`, atlas layer di
+`Scene::init()`, dan mapping layer di `GreedyMesher` / `LODMesher`.
+
 ### Noise Stack
 
 - Perlin, FBM, Value, Ridge, Cellular — composable noise pipeline
@@ -148,7 +174,10 @@ external/
 | ----------| ---------|
 | Plain    | Active  |
 | Desert   | Active  |
-| Mountain | Planned |
+| Bigger Mountain (sub-biome gunung lebih besar & gemuk, jarang; puncak salju/es + lembah es) | Active |
+| Volcanic Mountain (massif hell-rock bertingkat, lubang mulut + stomach lava, spike batu) | Active |
+| Frost Mountain (massif salju/es paling tinggi & gemuk; puncak tumpul bermulut, bahu tebal, cirque + danau beku, ice spike arah acak; spawn jauh dari volcanic) | Active |
+| Mountain | Active |
 | Cave     | Planned |
 
 ---

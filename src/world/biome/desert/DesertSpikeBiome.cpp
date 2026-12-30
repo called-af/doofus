@@ -2,12 +2,12 @@
 
 BlockType DesertSpikeBiome::getTopBlock()
 {
-    return BlockType::Sand;
+    return BlockType::BandedSandstone;
 }
 
 BlockType DesertSpikeBiome::getMiddleBlock()
 {
-    return BlockType::Stone;
+    return BlockType::Siltstone;
 }
 
 BlockType DesertSpikeBiome::getBottomBlock()

@@ -12,6 +12,7 @@ struct LODSpan {
     bool needsBottomCap;
     bool needsSkirt;
     bool volcanic = false; // use per-Y Volcanic Mountain hell-rock materials
+    bool frost = false;   // use per-Y Frost Mountain snow/ice materials
 };
 
 // Column representing all vertical spans at a given XZ sample point

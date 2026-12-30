@@ -4,12 +4,14 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec2 aUV;
 layout(location=2) in float aLayer;
 layout(location=3) in float aLight;
+layout(location=4) in vec2 aTint;   // biome colormap uv (temperature, humidity)
 
 out vec2  TexCoord;
 flat out int   TexLayer;
 out vec3  FragPos;
 out float FaceLight;
 out vec3  Normal;
+out vec2  vTint;         // biome colormap uv (temperature, humidity)
 out float vSpawnT;   // 0..1 spawn animation progress
 
 uniform mat4 model;
@@ -41,6 +43,7 @@ void main()
     TexCoord  = aUV;
     TexLayer  = int(aLayer);
     FaceLight = aLight;
+    vTint     = aTint;
 
     // ── Normal derived from baked light tier ──────────────────────────────────────
     int faceIdx = 0;

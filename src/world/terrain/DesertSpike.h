@@ -13,6 +13,7 @@ struct DesertSpikeSpan
 struct DesertSpikeColumnSample
 {
     float mask = 0.0f;         // 0 = outside; 0..1 = transition; 1 = core
+    float transition = 0.0f;   // 0 = core; 0..1 outer skirt toward neighbor biome
     float heightOffset = 0.0f; // rocky mounds + boulders height offset
     float rockMask = 0.0f;     // 0..1 local rockiness (basalt/stone boulders & mounds)
 
@@ -60,7 +61,8 @@ public:
     static int applyTerrainHeight(int rawHeight, const DesertSpikeColumnSample &sample);
 
     static BlockType sampleBodyBlock(int worldX, int worldZ, int y, int topY,
-                                     float mask, float rockMask);
+                                     float mask, float rockMask,
+                                     float transition = 0.0f);
     static BlockType sampleSpikeBlock(int worldX, int worldZ, int y,
                                       int spikeBottomY, int spikeTopY);
 };

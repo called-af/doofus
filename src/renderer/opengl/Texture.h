@@ -10,7 +10,8 @@ public:
 
   Texture(
       const std::string &path,
-      bool pixelated = true);
+      bool pixelated = true,
+      bool smooth = false);
 
   void bind(int unit = 0);
 };

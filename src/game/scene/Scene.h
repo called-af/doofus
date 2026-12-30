@@ -39,6 +39,7 @@ private:
   std::unique_ptr<Shader> shader;
   std::unique_ptr<Shader> uiShader;
   std::unique_ptr<TextureArray> atlas;
+  std::unique_ptr<Texture> biomeColormap;
   std::unique_ptr<Model> playerModel;
   std::unique_ptr<Shader> playerShader;
   ShadowMap shadowMap;

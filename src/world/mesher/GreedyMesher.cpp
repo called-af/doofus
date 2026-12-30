@@ -1,5 +1,7 @@
 #include "GreedyMesher.h"
 #include "../Chunk.h"
+#include "../climate/FoliageTint.h"
+#include <cmath>
 #include <iostream>
 #include <vector>
 
@@ -12,10 +14,11 @@ struct FaceMaskCell {
 };
 
 // Helper: push 1 vertex to the vertex buffer
-// Vertex format: [x, y, z, u, v, textureLayer, light]
+// Vertex format: [x, y, z, u, v, textureLayer, light, tintU, tintV]
 static inline void pushVertex(std::vector<float> &vertexBuffer, float x,
                               float y, float z, float u, float v,
-                              float textureLayer, float light) {
+                              float textureLayer, float light,
+                              float tintU, float tintV) {
   vertexBuffer.push_back(x);
   vertexBuffer.push_back(y);
   vertexBuffer.push_back(z);
@@ -26,6 +29,9 @@ static inline void pushVertex(std::vector<float> &vertexBuffer, float x,
   vertexBuffer.push_back(textureLayer);
 
   vertexBuffer.push_back(light);
+
+  vertexBuffer.push_back(tintU);
+  vertexBuffer.push_back(tintV);
 }
 
 // Select the texture layer based on block type + face direction
@@ -52,6 +58,64 @@ static inline int getTextureLayerForFace(BlockType blockType, int faceAxis,
     return 8;
   if (blockType == BlockType::Cinder)
     return 9;
+  if (blockType == BlockType::RedSand)
+    return 10;
+  if (blockType == BlockType::Sandstone)
+    return 11;
+  if (blockType == BlockType::Terracotta)
+    return 12;
+  if (blockType == BlockType::Water)
+    return 13;
+  if (blockType == BlockType::OakLog)
+    return (faceAxis == 1) ? 15 : 14;
+  if (blockType == BlockType::BirchLog)
+    return (faceAxis == 1) ? 17 : 16;
+  if (blockType == BlockType::OakLeaves)
+    return 18;
+  if (blockType == BlockType::BirchLeaves)
+    return 19;
+  if (blockType == BlockType::PineLeaves)
+    return 20;
+
+  // New biome rock palette
+  if (blockType == BlockType::MossyStone)
+    return 21;
+  if (blockType == BlockType::Granite)
+    return 22;
+  if (blockType == BlockType::Clay)
+    return 23;
+  if (blockType == BlockType::Siltstone)
+    return 24;
+  if (blockType == BlockType::Gypsum)
+    return 25;
+  if (blockType == BlockType::Laterite)
+    return 26;
+  if (blockType == BlockType::Scoria)
+    return 27;
+  if (blockType == BlockType::SulfurStone)
+    return 28;
+  if (blockType == BlockType::SmolderRock)
+    return 29;
+  if (blockType == BlockType::Snow)
+    return 30;
+  if (blockType == BlockType::Ice)
+    return 31;
+  if (blockType == BlockType::FrostStone)
+    return 32;
+
+  // Terrace / oasis & mountain gradient palette
+  if (blockType == BlockType::Travertine)
+    return 33;
+  if (blockType == BlockType::BandedSandstone)
+    return 34;
+  if (blockType == BlockType::OasisMarble)
+    return 35;
+  if (blockType == BlockType::Schist)
+    return 36;
+  if (blockType == BlockType::Gneiss)
+    return 37;
+  if (blockType == BlockType::SummitMarble)
+    return 38;
   return 0;
 }
 
@@ -62,6 +126,17 @@ static void emitQuad(std::vector<float> &vertexBuffer, float p0x, float p0y,
                      int faceAxis, bool isBackFace, int quadWidth,
                      int quadHeight, int textureLayerId, int uvOffsetU,
                      int uvOffsetV) {
+  // Biome colormap tint uv — computed once per quad on the CPU (worker thread)
+  // so the fragment shader never evaluates any noise.
+  float tintU = 0.5f, tintV = 0.5f;
+  if (FoliageTint::isTintedLayer(textureLayerId)) {
+    const float centerX = (p0x + p1x + p2x + p3x) * 0.25f;
+    const float centerY = (p0y + p1y + p2y + p3y) * 0.25f;
+    const float centerZ = (p0z + p1z + p2z + p3z) * 0.25f;
+    FoliageTint::computeUV((int)std::floor(centerX), (int)std::floor(centerZ),
+                           centerY, tintU, tintV);
+  }
+
   float uvWidth = (float)quadWidth;
   float uvHeight = (float)quadHeight;
   float u0 = uvOffsetU, v0 = uvOffsetV;
@@ -80,51 +155,51 @@ static void emitQuad(std::vector<float> &vertexBuffer, float p0x, float p0y,
 
   if (faceAxis == 1) {
     if (!isBackFace) {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v1, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v0, textureLayerId, light);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v0, textureLayerId, light, tintU, tintV);
     } else {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v0, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v1, textureLayerId, light);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v1, textureLayerId, light, tintU, tintV);
     }
   } else if (faceAxis == 2) {
     if (!isBackFace) {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v0, textureLayerId, light);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v0, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v1, textureLayerId, light);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v0, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v1, textureLayerId, light);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v1, textureLayerId, light);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v1, textureLayerId, light, tintU, tintV);
     } else {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u1, v0, textureLayerId, light);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, u1, v1, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u0, v1, textureLayerId, light);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u1, v0, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u0, v1, textureLayerId, light);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, u0, v0, textureLayerId, light);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u1, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, u1, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u0, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u1, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u0, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, u0, v0, textureLayerId, light, tintU, tintV);
     }
   } else {
     if (!isBackFace) {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, v0, u1, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, v1, u0, textureLayerId, light);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, v0, u1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, v1, u0, textureLayerId, light, tintU, tintV);
     } else {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, v1, u0, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, v0, u1, textureLayerId, light);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, v1, u0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, v0, u1, textureLayerId, light, tintU, tintV);
     }
   }
 }

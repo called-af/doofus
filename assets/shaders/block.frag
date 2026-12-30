@@ -10,6 +10,7 @@ in vec3  FragPos;
 in float FaceLight;
 in vec3  Normal;
 in float vSpawnT;   // 0..1 spawn animation progress
+in vec2  vTint;     // biome colormap uv (temperature, humidity)
 
 out vec4 FragColor;
 
@@ -26,6 +27,10 @@ uniform vec3  uLightColor;
 uniform vec3  uAmbientColor;
 uniform int   uIsLOD;
 uniform float uTime;
+
+// Biome colormap tint (Minecraft-style grass colormap lookup).
+// Sampled with per-vertex climate uv baked by the CPU meshers.
+uniform sampler2D uBiomeColormap;
 
 // Directional shadow map (terrain / placed blocks cast and receive shadows).
 uniform sampler2D uShadowMap;
@@ -65,10 +70,37 @@ float calcFogFactor(float dist, float fStart, float fEnd)
     return 1.0 - t * t;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+//  Biome foliage & grass tint — colormap texture lookup (no per-pixel noise)
+// ─────────────────────────────────────────────────────────────────────────────
+vec3 sampleBiomeTint(int layer)
+{
+    vec3 tint = texture(uBiomeColormap, clamp(vTint, 0.0, 1.0)).rgb;
+
+    // Per-species leaf hue variation relative to the grass colormap color.
+    if      (layer == 18) tint *= vec3(0.89, 0.93, 0.85); // OakLeaves
+    else if (layer == 19) tint *= vec3(1.15, 1.08, 1.15); // BirchLeaves
+    else if (layer == 20) tint *= vec3(0.57, 0.70, 1.04); // PineLeaves
+
+    return tint;
+}
+
 void main()
 {
     vec4 texColor = texture(atlas, vec3(fract(TexCoord), TexLayer));
     if (texColor.a < 0.01) discard;
+
+    // Apply biome colormap tinting to grayscale grass & leaf textures.
+    // On grass_side (Layer 1), only tint the grayscale grass overhang pixels
+    // and leave the brown dirt pixels untouched.
+    if (TexLayer == 0 || TexLayer == 18 || TexLayer == 19 || TexLayer == 20) {
+        texColor.rgb *= sampleBiomeTint(TexLayer);
+    } else if (TexLayer == 1) {
+        float chroma = max(abs(texColor.r - texColor.g), abs(texColor.g - texColor.b));
+        if (chroma < 0.04) {
+            texColor.rgb *= sampleBiomeTint(0);
+        }
+    }
 
     // Exact geometric face normal computed from derivatives (perfect voxel + slope normals)
     vec3 geomNormal = normalize(cross(dFdx(FragPos), dFdy(FragPos)));
@@ -140,10 +172,11 @@ void main()
         vec3 emberGlow = vec3(0.55, 0.18, 0.03) * (emberPulse * emberPulse);
         lit += emberGlow * (1.0 - ndotl * 0.4);
     }
-    else if (TexLayer == 11) {
-        // Layer 11: Heaven Crystal
-        float shimmer = 0.5 + 0.5 * sin(FragPos.y * 2.2 + FragPos.x + uTime * 2.5);
-        lit += vec3(0.18, 0.38, 0.55) * (shimmer * 0.40);
+    else if (TexLayer == 13) {
+        // Layer 13: Oasis Water (subtle animated surface glint)
+        float ripple = 0.5 + 0.5 * sin(FragPos.x * 1.4 + FragPos.z * 1.1 + uTime * 1.8);
+        ripple *= 0.6 + 0.4 * sin(FragPos.x * 0.7 - FragPos.z * 1.7 - uTime * 1.1);
+        lit += vec3(0.04, 0.08, 0.12) * ripple;
     }
 
     // ─── Fog ──────────────────────────────────────────────────────────────

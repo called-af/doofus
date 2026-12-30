@@ -20,7 +20,10 @@ Mesh::Mesh(const float *vertices, unsigned int size,
 }
 
 void Mesh::setupVertexArray(const float *vertices, unsigned int size) {
-  vertexCount = size / (7 * sizeof(float));
+  // Vertex layout: [x, y, z, u, v, textureLayer, light, tintU, tintV]
+  constexpr int FLOATS_PER_VERTEX = 9;
+
+  vertexCount = size / (FLOATS_PER_VERTEX * sizeof(float));
   bufferCapacity = size;
 
   glGenVertexArrays(1, &VAO);
@@ -32,29 +35,34 @@ void Mesh::setupVertexArray(const float *vertices, unsigned int size) {
   glBufferData(GL_ARRAY_BUFFER, size, vertices, GL_DYNAMIC_DRAW);
 
   // position
-  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void *)0);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, FLOATS_PER_VERTEX * sizeof(float), (void *)0);
   glEnableVertexAttribArray(0);
 
   // uv
-  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 7 * sizeof(float),
+  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, FLOATS_PER_VERTEX * sizeof(float),
                         (void *)(3 * sizeof(float)));
   glEnableVertexAttribArray(1);
 
   // layer
-  glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, 7 * sizeof(float),
+  glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, FLOATS_PER_VERTEX * sizeof(float),
                         (void *)(5 * sizeof(float)));
   glEnableVertexAttribArray(2);
 
-  glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, 7 * sizeof(float),
+  // light
+  glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, FLOATS_PER_VERTEX * sizeof(float),
                         (void *)(6 * sizeof(float)));
-
   glEnableVertexAttribArray(3);
+
+  // biome colormap tint uv (temperature, humidity)
+  glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, FLOATS_PER_VERTEX * sizeof(float),
+                        (void *)(7 * sizeof(float)));
+  glEnableVertexAttribArray(4);
 
   glBindVertexArray(0);
 }
 
 void Mesh::update(const float *vertices, unsigned int size) {
-  vertexCount = size / (7 * sizeof(float));
+  vertexCount = size / (9 * sizeof(float));
 
   glBindBuffer(GL_ARRAY_BUFFER, VBO);
   if (size > bufferCapacity) {

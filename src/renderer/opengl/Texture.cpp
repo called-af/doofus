@@ -5,7 +5,8 @@
 
 Texture::Texture(
     const std::string& path,
-    bool pixelated
+    bool pixelated,
+    bool smooth
 ) {
     glGenTextures(1, &id);
 
@@ -16,7 +17,22 @@ Texture::Texture(
 
     // FILTERING
 
-    if (pixelated) {
+    if (smooth) {
+
+        // gradient / colormap textures — bilinear interpolation
+        glTexParameteri(
+            GL_TEXTURE_2D,
+            GL_TEXTURE_MIN_FILTER,
+            GL_LINEAR
+        );
+
+        glTexParameteri(
+            GL_TEXTURE_2D,
+            GL_TEXTURE_MAG_FILTER,
+            GL_LINEAR
+        );
+    }
+    else if (pixelated) {
 
         // voxel / pixel art
         glTexParameteri(

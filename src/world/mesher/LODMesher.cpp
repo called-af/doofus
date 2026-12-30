@@ -1,8 +1,12 @@
 #include "LODMesher.h"
 #include "../TerrainGenerator.h"
+#include "../terrain/FrostMountain.h"
+#include "../climate/FoliageTint.h"
 #include "../noise/FBMNoise.h"
 #include "../noise/RidgeNoise.h"
+#include "../terrain/RockPalette.h"
 #include "../terrain/TerrainSampler.h"
+#include "../vegetation/PlainsVegetation.h"
 #include "../../core/Setting.h"
 
 #include <algorithm>
@@ -11,10 +15,11 @@
 namespace
 {
 
-    // Push 1 vertex to the vertex buffer: [x, y, z, u, v, textureLayer, light]
+    // Push 1 vertex to the vertex buffer: [x, y, z, u, v, textureLayer, light, tintU, tintV]
     inline void pushVertex(std::vector<float> &vertexBuffer, float x,
                            float y, float z, float u, float v,
-                           float textureLayer, float light)
+                           float textureLayer, float light,
+                           float tintU, float tintV)
     {
         vertexBuffer.push_back(x);
         vertexBuffer.push_back(y);
@@ -23,6 +28,8 @@ namespace
         vertexBuffer.push_back(v);
         vertexBuffer.push_back(textureLayer);
         vertexBuffer.push_back(light);
+        vertexBuffer.push_back(tintU);
+        vertexBuffer.push_back(tintV);
     }
 
     // Push indices for a quad made of 4 already-emitted vertices.
@@ -65,17 +72,68 @@ namespace
             return 8;
         if (blockType == BlockType::Cinder)
             return 9;
+        if (blockType == BlockType::RedSand)
+            return 10;
+        if (blockType == BlockType::Sandstone)
+            return 11;
+        if (blockType == BlockType::Terracotta)
+            return 12;
+        if (blockType == BlockType::Water)
+            return 13;
+        if (blockType == BlockType::OakLog)
+            return (faceAxis == 1) ? 15 : 14;
+        if (blockType == BlockType::BirchLog)
+            return (faceAxis == 1) ? 17 : 16;
+        if (blockType == BlockType::OakLeaves)
+            return 18;
+        if (blockType == BlockType::BirchLeaves)
+            return 19;
+        if (blockType == BlockType::PineLeaves)
+            return 20;
+
+        // New biome rock palette
+        if (blockType == BlockType::MossyStone)
+            return 21;
+        if (blockType == BlockType::Granite)
+            return 22;
+        if (blockType == BlockType::Clay)
+            return 23;
+        if (blockType == BlockType::Siltstone)
+            return 24;
+        if (blockType == BlockType::Gypsum)
+            return 25;
+        if (blockType == BlockType::Laterite)
+            return 26;
+        if (blockType == BlockType::Scoria)
+            return 27;
+        if (blockType == BlockType::SulfurStone)
+            return 28;
+        if (blockType == BlockType::SmolderRock)
+            return 29;
+        if (blockType == BlockType::Snow)
+            return 30;
+        if (blockType == BlockType::Ice)
+            return 31;
+        if (blockType == BlockType::FrostStone)
+            return 32;
+
+        // Terrace / oasis & mountain gradient palette
+        if (blockType == BlockType::Travertine)
+            return 33;
+        if (blockType == BlockType::BandedSandstone)
+            return 34;
+        if (blockType == BlockType::OasisMarble)
+            return 35;
+        if (blockType == BlockType::Schist)
+            return 36;
+        if (blockType == BlockType::Gneiss)
+            return 37;
+        if (blockType == BlockType::SummitMarble)
+            return 38;
         return 0;
     }
 
-    inline BlockType lodSideBlockType(int topY, BlockType surfaceType)
-    {
-        if (topY >= 270)
-            return BlockType::Stone;
-        if (topY <= Setting::hellCanyonRimY)
-            return (surfaceType == BlockType::Stone) ? BlockType::Stone : BlockType::Basalt;
-        return BlockType::Stone;
-    }
+    // (lodSideBlockType dihapus — dinding LOD kini memakai RockPalette per-Y.)
 
     // Emit horizontal top quad facing +Y
     void emitTopQuad(std::vector<float> &vertexBuffer, std::vector<unsigned int> &indexBuffer,
@@ -86,13 +144,20 @@ namespace
         constexpr float light = 1.0f;
         const float u0 = minX, v0 = minZ;
         const float u1 = maxX, v1 = maxZ;
-        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 7);
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 9);
+
+        // Biome colormap tint uv (CPU-computed, one lookup per quad).
+        float tintU = 0.5f, tintV = 0.5f;
+        if (FoliageTint::isTintedLayer((int)layer))
+            FoliageTint::computeUV((int)((minX + maxX) * 0.5f),
+                                   (int)((minZ + maxZ) * 0.5f),
+                                   y, tintU, tintV);
 
         // CCW when seen from above
-        pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light);
-        pushVertex(vertexBuffer, maxX, y, maxZ, u1, v1, layer, light);
-        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light);
-        pushVertex(vertexBuffer, minX, y, minZ, u0, v0, layer, light);
+        pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light, tintU, tintV);
+        pushVertex(vertexBuffer, maxX, y, maxZ, u1, v1, layer, light, tintU, tintV);
+        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light, tintU, tintV);
+        pushVertex(vertexBuffer, minX, y, minZ, u0, v0, layer, light, tintU, tintV);
 
         pushQuadIndices(indexBuffer, base, 0, 1, 2, 3);
     }
@@ -106,13 +171,16 @@ namespace
         constexpr float light = 0.55f;
         const float u0 = minX, v0 = minZ;
         const float u1 = maxX, v1 = maxZ;
-        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 7);
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 9);
+
+        // Bottom caps never use tinted layers — neutral colormap center.
+        const float tintU = 0.5f, tintV = 0.5f;
 
         // CCW looking from below (-Y)
-        pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light);
-        pushVertex(vertexBuffer, maxX, y, maxZ, u1, v1, layer, light);
-        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light);
-        pushVertex(vertexBuffer, minX, y, minZ, u0, v0, layer, light);
+        pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light, tintU, tintV);
+        pushVertex(vertexBuffer, maxX, y, maxZ, u1, v1, layer, light, tintU, tintV);
+        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light, tintU, tintV);
+        pushVertex(vertexBuffer, minX, y, minZ, u0, v0, layer, light, tintU, tintV);
 
         pushQuadIndices(indexBuffer, base, 0, 3, 2, 1);
     }
@@ -131,23 +199,29 @@ namespace
         constexpr float light = 0.80f;
         const float u0 = minZ, v0 = minY;
         const float u1 = maxZ, v1 = maxY;
-        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 7);
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 9);
+
+        // Biome colormap tint uv (grass side overlay / leaf walls).
+        float tintU = 0.5f, tintV = 0.5f;
+        if (FoliageTint::isTintedLayer((int)layer))
+            FoliageTint::computeUV((int)x, (int)((minZ + maxZ) * 0.5f),
+                                   maxY, tintU, tintV);
 
         if (!isBackFace)
         {
             // +X normal
-            pushVertex(vertexBuffer, x, minY, minZ, u0, v0, layer, light);
-            pushVertex(vertexBuffer, x, maxY, minZ, u0, v1, layer, light);
-            pushVertex(vertexBuffer, x, maxY, maxZ, u1, v1, layer, light);
-            pushVertex(vertexBuffer, x, minY, maxZ, u1, v0, layer, light);
+            pushVertex(vertexBuffer, x, minY, minZ, u0, v0, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, x, maxY, minZ, u0, v1, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, x, maxY, maxZ, u1, v1, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, x, minY, maxZ, u1, v0, layer, light, tintU, tintV);
         }
         else
         {
             // -X normal
-            pushVertex(vertexBuffer, x, minY, maxZ, u0, v0, layer, light);
-            pushVertex(vertexBuffer, x, maxY, maxZ, u0, v1, layer, light);
-            pushVertex(vertexBuffer, x, maxY, minZ, u1, v1, layer, light);
-            pushVertex(vertexBuffer, x, minY, minZ, u1, v0, layer, light);
+            pushVertex(vertexBuffer, x, minY, maxZ, u0, v0, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, x, maxY, maxZ, u0, v1, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, x, maxY, minZ, u1, v1, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, x, minY, minZ, u1, v0, layer, light, tintU, tintV);
         }
 
         pushQuadIndices(indexBuffer, base, 0, 1, 2, 3);
@@ -165,7 +239,7 @@ namespace
     // stay connected), otherwise the original contBot.
     int scanHourglassStemSpans(int wx, int wz, int floorH, int contBot,
                                int stride, bool expandStemSpanTop, float pDepth,
-                               bool volcanic, LODColumn &col)
+                               bool volcanic, bool frost, LODColumn &col)
     {
         const int stemTop = contBot;
         // Shared with voxel generation and collision: the stem reaches down to
@@ -205,8 +279,10 @@ namespace
                     // visible quad instead of a zero-height span.
                     const int spanTop = std::min(stemSpanTop + spanTopExtend, stemTop);
                     col.spans.push_back({spanTop, stemSpanBot,
-                                         volcanic ? BlockType::Basalt : BlockType::Stone,
-                                         true, true, volcanic});
+                                         frost ? BlockType::FrostStone
+                                               : (volcanic ? BlockType::Basalt
+                                                           : BlockType::Stone),
+                                         true, true, volcanic, frost});
                     stemSpanBot = -1;
                     stemSpanTop = -1;
                 }
@@ -236,14 +312,20 @@ namespace
                               bool expandStemSpanTop, LODColumn &col)
     {
         const bool volcanic = s.volcanic || s.volcanicSpike;
+        const bool frosty = s.frost || s.frostSpike;
         struct RawInterval
         {
             int bottom = 0;
             int top = 0;
             bool topIsSpike = false;
             bool topIsDesertSpike = false;
+            bool topIsDesertBridge = false;
+            bool topIsTree = false;
+            BlockType treeBlock = BlockType::OakLeaves;
+            bool topIsFrostSpike = false;
         };
-        RawInterval intervals[kMaxVolcanicSpikeSpans + kMaxDesertSpikeSpans + 1];
+        RawInterval intervals[kMaxVolcanicSpikeSpans + kMaxDesertSpikeSpans +
+                              kMaxDesertFeatureSpans + kMaxFrostSpikeSpans + 4];
         int count = 0;
 
         if (s.volcanicStomach && s.stomachFloorY > s.floorH)
@@ -261,7 +343,7 @@ namespace
             {
                 const int finalContinentBot = scanHourglassStemSpans(
                     wx, wz, s.floorH, s.contBot, stride, expandStemSpanTop,
-                    s.pDepth, volcanic, col);
+                    s.pDepth, volcanic, frosty, col);
                 intervals[count++] = {finalContinentBot, s.contTop, false, false};
             }
         }
@@ -271,11 +353,46 @@ namespace
             if (spike.topY >= spike.bottomY)
                 intervals[count++] = {spike.bottomY, spike.topY, true, false};
         }
+        for (int i = 0; i < s.frostSpikeSpanCount && i < kMaxFrostSpikeSpans; ++i)
+        {
+            const FrostSpikeSpan &spike = s.frostSpikeSpans[i];
+            if (spike.topY < spike.bottomY)
+                continue;
+            RawInterval frostIv{};
+            frostIv.bottom = spike.bottomY;
+            frostIv.top = spike.topY;
+            frostIv.topIsFrostSpike = true;
+            intervals[count++] = frostIv;
+        }
         for (int i = 0; i < s.desertSpikeSpanCount && i < kMaxDesertSpikeSpans; ++i)
         {
             const DesertSpikeSpan &spike = s.desertSpikeSpans[i];
             if (spike.topY >= spike.bottomY)
-                intervals[count++] = {spike.bottomY, spike.topY, false, true};
+                intervals[count++] = {spike.bottomY, spike.topY, false, true, false};
+        }
+        if (s.desertTerrain.active())
+        {
+            const DesertTerrainColumnSample &desert = s.desertTerrain;
+            for (int i = 0; i < desert.bridgeSpanCount && i < kMaxDesertFeatureSpans; ++i)
+            {
+                const DesertFeatureSpan &bridge = desert.bridgeSpans[i];
+                if (bridge.topY >= bridge.bottomY)
+                    intervals[count++] = {bridge.bottomY, bridge.topY, false, false, true};
+            }
+        }
+        if (s.contTop > 0 && !volcanic && !frosty && !s.desertTerrain.active() && !s.desertSpike)
+        {
+            const TreeLODSample tree = PlainsVegetation::sampleLODColumn(wx, wz);
+            if (tree.hasTrunk && tree.trunkTopY >= tree.trunkBottomY)
+            {
+                intervals[count++] = {tree.trunkBottomY, tree.trunkTopY,
+                                      false, false, false, true, tree.trunkBlock};
+            }
+            if (tree.hasCanopy && tree.canopyTopY >= tree.canopyBottomY)
+            {
+                intervals[count++] = {tree.canopyBottomY, tree.canopyTopY,
+                                      false, false, false, true, tree.canopyBlock};
+            }
         }
         if (count == 0)
             return;
@@ -287,7 +404,8 @@ namespace
                              (a.bottom == b.bottom && a.top < b.top);
                   });
 
-        RawInterval merged[kMaxVolcanicSpikeSpans + kMaxDesertSpikeSpans + 1];
+        RawInterval merged[kMaxVolcanicSpikeSpans + kMaxDesertSpikeSpans +
+                           kMaxDesertFeatureSpans + kMaxFrostSpikeSpans + 4];
         int mergedCount = 0;
         for (int i = 0; i < count; ++i)
         {
@@ -301,11 +419,22 @@ namespace
                     last.top = cur.top;
                     last.topIsSpike = cur.topIsSpike;
                     last.topIsDesertSpike = cur.topIsDesertSpike;
+                    last.topIsDesertBridge = cur.topIsDesertBridge;
+                    last.topIsTree = cur.topIsTree;
+                    last.treeBlock = cur.treeBlock;
+                    last.topIsFrostSpike = cur.topIsFrostSpike;
                 }
                 else if (cur.top == last.top)
                 {
                     last.topIsSpike = last.topIsSpike || cur.topIsSpike;
                     last.topIsDesertSpike = last.topIsDesertSpike || cur.topIsDesertSpike;
+                    last.topIsDesertBridge = last.topIsDesertBridge || cur.topIsDesertBridge;
+                    last.topIsFrostSpike = last.topIsFrostSpike || cur.topIsFrostSpike;
+                    if (cur.topIsTree)
+                    {
+                        last.topIsTree = true;
+                        last.treeBlock = cur.treeBlock;
+                    }
                 }
                 last.bottom = std::min(last.bottom, cur.bottom);
                 continue;
@@ -321,7 +450,14 @@ namespace
                 surfaceType = BlockType::Obsidian;
             else if (m.topIsDesertSpike)
                 surfaceType = BlockType::Sand;
-            col.spans.push_back({m.top, m.bottom, surfaceType, true, true, volcanic});
+            else if (m.topIsFrostSpike)
+                surfaceType = BlockType::Ice;
+            else if (m.topIsDesertBridge)
+                surfaceType = DesertTerrain::sampleBridgeBlock(
+                    wx, wz, m.top, s.desertTerrain);
+            else if (m.topIsTree)
+                surfaceType = m.treeBlock;
+            col.spans.push_back({m.top, m.bottom, surfaceType, true, true, volcanic, frosty});
         }
     }
 
@@ -339,23 +475,29 @@ namespace
         constexpr float light = 0.70f;
         const float u0 = minX, v0 = minY;
         const float u1 = maxX, v1 = maxY;
-        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 7);
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 9);
+
+        // Biome colormap tint uv (grass side overlay / leaf walls).
+        float tintU = 0.5f, tintV = 0.5f;
+        if (FoliageTint::isTintedLayer((int)layer))
+            FoliageTint::computeUV((int)((minX + maxX) * 0.5f), (int)z,
+                                   maxY, tintU, tintV);
 
         if (!isBackFace)
         {
             // +Z normal
-            pushVertex(vertexBuffer, maxX, minY, z, u0, v0, layer, light);
-            pushVertex(vertexBuffer, maxX, maxY, z, u0, v1, layer, light);
-            pushVertex(vertexBuffer, minX, maxY, z, u1, v1, layer, light);
-            pushVertex(vertexBuffer, minX, minY, z, u1, v0, layer, light);
+            pushVertex(vertexBuffer, maxX, minY, z, u0, v0, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, maxX, maxY, z, u0, v1, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, minX, maxY, z, u1, v1, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, minX, minY, z, u1, v0, layer, light, tintU, tintV);
         }
         else
         {
             // -Z normal
-            pushVertex(vertexBuffer, minX, minY, z, u0, v0, layer, light);
-            pushVertex(vertexBuffer, minX, maxY, z, u0, v1, layer, light);
-            pushVertex(vertexBuffer, maxX, maxY, z, u1, v1, layer, light);
-            pushVertex(vertexBuffer, maxX, minY, z, u1, v0, layer, light);
+            pushVertex(vertexBuffer, minX, minY, z, u0, v0, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, minX, maxY, z, u0, v1, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, maxX, maxY, z, u1, v1, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, maxX, minY, z, u1, v0, layer, light, tintU, tintV);
         }
 
         pushQuadIndices(indexBuffer, base, 0, 1, 2, 3);
@@ -502,9 +644,116 @@ namespace
             return;
         }
 
+        // Frost Mountain spans: per-Y snow/ice/rock layering identical to the
+        // voxel generator, so LOD cliffs keep the banded gradient.
+        if (span.frost && !pillarSpan)
+        {
+            int frostCursor = bY;
+            int frostRunTop = -1;
+            int frostRunBot = -1;
+            BlockType frostRunType = BlockType::Air;
+            auto flushFrostRun = [&]()
+            {
+                if (frostRunTop >= 0 && frostRunBot <= frostRunTop)
+                    emitSegment(frostRunBot, frostRunTop, frostRunType);
+                frostRunTop = -1;
+                frostRunBot = -1;
+            };
+
+            while (frostCursor >= aY)
+            {
+                const int step = (frostCursor > bY - 3) ? 1 : std::max(1, stride);
+                const int low = std::max(aY, frostCursor - step + 1);
+                const BlockType type = FrostMountain::sampleSolidBlock(
+                    col.worldX, col.worldZ, frostCursor);
+                if (type == BlockType::Air)
+                {
+                    flushFrostRun();
+                    frostCursor = low - 1;
+                    continue;
+                }
+                if (frostRunTop < 0)
+                {
+                    frostRunType = type;
+                    frostRunTop = frostCursor;
+                    frostRunBot = low;
+                }
+                else if (type == frostRunType)
+                {
+                    frostRunBot = low;
+                }
+                else
+                {
+                    flushFrostRun();
+                    frostRunType = type;
+                    frostRunTop = frostCursor;
+                    frostRunBot = low;
+                }
+                frostCursor = low - 1;
+            }
+            flushFrostRun();
+            return;
+        }
+
         if (!pillarSpan)
         {
-            emitSegment(aY, bY, lodSideBlockType(span.topY, span.surfaceType));
+            const float patch = RockPalette::bodyPatch(col.worldX, col.worldZ);
+
+            // Fitur desert aktif (canyon/mesa/badlands/oasis): material
+            // dinding disampel dari fungsi voxel yang sama per-Y supaya
+            // strata LOD persis cocok dengan chunk dekat.
+            if (RockPalette::isDesertSurface(span.surfaceType))
+            {
+                const DesertTerrainColumnSample desert =
+                    DesertTerrain::sampleColumn(col.worldX, col.worldZ);
+                if (desert.active())
+                {
+                    int desertCursor = bY;
+                    while (desertCursor >= aY)
+                    {
+                        const BlockType desertMat = DesertTerrain::sampleBlockAt(
+                            col.worldX, col.worldZ, desertCursor, desert);
+                        if (desertMat == BlockType::Air)
+                        {
+                            --desertCursor;
+                            continue;
+                        }
+                        int desertBot = desertCursor;
+                        while (desertBot > aY &&
+                               DesertTerrain::sampleBlockAt(col.worldX, col.worldZ,
+                                                             desertBot - 1, desert) ==
+                                   desertMat)
+                            --desertBot;
+                        emitSegment(desertBot, desertCursor, desertMat);
+                        desertCursor = desertBot - 1;
+                    }
+                    return;
+                }
+            }
+
+            // Blok permukaan paling atas + veneer 3 blok mengikuti pola voxel
+            // generateSurface; di bawahnya gradasi palet batu kasar per-Y
+            // dengan run panjang digabung supaya quad greedy tetap sedikit.
+            emitSegment(bY, bY, span.surfaceType);
+            const int veneerHi = bY - 1;
+            const int veneerLo = std::max(aY, veneerHi - 2);
+            if (veneerLo <= veneerHi)
+                emitSegment(veneerLo, veneerHi,
+                            RockPalette::lodVeneerBlock(span.surfaceType, col.worldX,
+                                                        col.worldZ, veneerHi, bY, patch));
+            int cursor = veneerLo - 1;
+            while (cursor >= aY)
+            {
+                const BlockType mat = RockPalette::lodSideBlock(
+                    span.surfaceType, col.worldX, col.worldZ, cursor, bY, patch);
+                int bot = cursor;
+                while (bot > aY &&
+                       RockPalette::lodSideBlock(span.surfaceType, col.worldX,
+                                                 col.worldZ, bot - 1, bY, patch) == mat)
+                    --bot;
+                emitSegment(bot, cursor, mat);
+                cursor = bot - 1;
+            }
             return;
         }
 
@@ -709,6 +958,13 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                         if (botType == BlockType::Air)
                             botType = BlockType::Basalt;
                     }
+                    else if (span.frost)
+                    {
+                        botType = FrostMountain::sampleSolidBlock(
+                            col.worldX, col.worldZ, span.bottomY);
+                        if (botType == BlockType::Air)
+                            botType = BlockType::FrostStone;
+                    }
                     emitBottomQuad(outVertices, outIndices, minX, maxX, minZ, maxZ,
                                    botY, botType);
                 }
@@ -860,6 +1116,13 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                             col.worldX, col.worldZ, span.bottomY);
                         if (botType == BlockType::Air)
                             botType = BlockType::Basalt;
+                    }
+                    else if (span.frost)
+                    {
+                        botType = FrostMountain::sampleSolidBlock(
+                            col.worldX, col.worldZ, span.bottomY);
+                        if (botType == BlockType::Air)
+                            botType = BlockType::FrostStone;
                     }
                     emitBottomQuad(outVertices, outIndices, minX, maxX, minZ, maxZ,
                                    botY, botType);
