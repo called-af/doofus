@@ -40,9 +40,6 @@ public:
     case BlockType::Cinder:
       return {tile * 3.0f, tile, tile * 4.0f, tile * 2.0f};
 
-    case BlockType::Lava:
-      return {0.0f, tile * 2.0f, tile, tile * 3.0f};
-
     case BlockType::RedSand:
       return {tile, tile * 2.0f, tile * 2.0f, tile * 3.0f};
 
@@ -51,9 +48,6 @@ public:
 
     case BlockType::Terracotta:
       return {tile * 3.0f, tile * 2.0f, tile * 4.0f, tile * 3.0f};
-
-    case BlockType::Water:
-      return {0.0f, tile * 3.0f, tile, tile * 4.0f};
 
     default:
       return {0, 0, 0, 0};

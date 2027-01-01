@@ -11,11 +11,20 @@ in float FaceLight;
 in vec3  Normal;
 in float vSpawnT;   // 0..1 spawn animation progress
 in vec2  vTint;     // biome colormap uv (temperature, humidity)
+flat in int vLiquid; // 0 = solid, otherwise liquid id
 
 out vec4 FragColor;
 
 uniform mat4 view;
 uniform sampler2DArray atlas;
+
+// Liquid metadata (indexed by liquid id; id 0 unused).
+uniform float uLiquidEmissive[8];
+uniform float uLiquidWave[8];
+uniform float uLiquidWaveFreq[8];
+uniform float uLiquidGlow[8];
+uniform float uLiquidFogBlend[8];
+uniform vec3 uLiquidFogTint[8];
 
 uniform vec3  cameraPos;
 uniform vec3  fogColor;
@@ -156,39 +165,44 @@ void main()
     vec3 lit   = texColor.rgb * light;
 
     // ─── Emissive Glow & Material Shading Enhancements ───────────────────
-    if (TexLayer == 6) {
-        // Layer 6: Molten Lava (Incandescent fiery magma flow & pulsation)
-        float wave1 = sin(FragPos.x * 0.9 + FragPos.z * 0.9 + uTime * 2.2);
-        float wave2 = cos(FragPos.x * 0.6 - FragPos.z * 0.7 + uTime * 1.6);
-        float heatPulse = 0.88 + 0.12 * (wave1 * 0.5 + wave2 * 0.5);
+int liquidId = vLiquid;
+bool isLiquid = liquidId > 0 && liquidId < 8;
+if (isLiquid) {
+    float liquidWaveAmp = uLiquidWave[liquidId];
+    float liquidWaveFreq = uLiquidWaveFreq[liquidId];
+    float wave1 = sin(FragPos.x * 0.9 + FragPos.z * 0.9 + uTime * liquidWaveFreq);
+    float wave2 = cos(FragPos.x * 0.6 - FragPos.z * 0.7 - uTime * liquidWaveFreq * 0.7);
+    float wave = 0.5 + 0.5 * (wave1 * 0.5 + wave2 * 0.5) * liquidWaveAmp;
 
-        // Vibrant glowing magma core color (radiates intensely even in dark caves/shadows)
+    if (uLiquidEmissive[liquidId] > 0.001) {
+        // Self-lit magma: strong pulsing core (non-Minecraft, volumetric feel).
+        float heatPulse = 0.88 + 0.12 * wave;
         vec3 lavaCore = texColor.rgb * vec3(1.35, 1.15, 0.85) * heatPulse;
-        lit = mix(lit * 0.25 + lavaCore * 0.80, lavaCore, 0.85);
+        lit = mix(lit * 0.25 + lavaCore * uLiquidGlow[liquidId], lavaCore, uLiquidEmissive[liquidId] * 0.85);
+    } else {
+        // Water: subtle animated surface glint.
+        vec3 waterGlint = vec3(0.04, 0.08, 0.12) * wave;
+        lit += waterGlint;
     }
-    else if (TexLayer == 9) {
-        // Layer 9: Cinder / Burning Embers
-        float emberPulse = 0.5 + 0.5 * sin(FragPos.x * 3.2 + FragPos.z * 3.2 + uTime * 2.8);
-        vec3 emberGlow = vec3(0.55, 0.18, 0.03) * (emberPulse * emberPulse);
-        lit += emberGlow * (1.0 - ndotl * 0.4);
-    }
-    else if (TexLayer == 13) {
-        // Layer 13: Oasis Water (subtle animated surface glint)
-        float ripple = 0.5 + 0.5 * sin(FragPos.x * 1.4 + FragPos.z * 1.1 + uTime * 1.8);
-        ripple *= 0.6 + 0.4 * sin(FragPos.x * 0.7 - FragPos.z * 1.7 - uTime * 1.1);
-        lit += vec3(0.04, 0.08, 0.12) * ripple;
-    }
-
-    // ─── Fog ──────────────────────────────────────────────────────────────
+}
+else if (TexLayer == 9) {
+    // Layer 9: Cinder / Burning Embers
+    float emberPulse = 0.5 + 0.5 * sin(FragPos.x * 3.2 + FragPos.z * 3.2 + uTime * 2.8);
+    vec3 emberGlow = vec3(0.55, 0.18, 0.03) * (emberPulse * emberPulse);
+    lit += emberGlow * (1.0 - ndotl * 0.4);
+}
+// ─── Fog ──────────────────────────────────────────────────────────────
     float dist              = length(FragPos - cameraPos);
     float effectiveFogStart = (uIsLOD == 1) ? fogStart * 0.75 : fogStart;
     float ff                = calcFogFactor(dist, effectiveFogStart, fogEnd);
     
     vec3 effectiveFogColor  = fogColor;
-    if (TexLayer == 6) {
-        // Lava's bright fiery radiance punches slightly through volcanic fog
-        effectiveFogColor = mix(fogColor, vec3(0.65, 0.25, 0.08), 0.22);
-        ff = clamp(ff * 1.12, 0.0, 1.0);
+    if (isLiquid) {
+        // Liquid fog tint (water is subtle, lava is warm).
+        effectiveFogColor = mix(fogColor, uLiquidFogTint[liquidId],
+                                uLiquidFogBlend[liquidId]);
+        if (uLiquidEmissive[liquidId] > 0.001)
+            ff = clamp(ff * 1.12, 0.0, 1.0);
     }
 
     vec3 color = mix(effectiveFogColor, lit, ff);

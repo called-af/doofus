@@ -101,35 +101,77 @@ int sampleRawContinentHeight(int worldX, int worldZ);
 // stone/hell-rock mix.
 BlockType sampleBiomeTransitionBlock(int worldX, int worldZ, int y)
 {
-    const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
-    const float raw = (terrain.plateau - Setting::plateauThreshold) /
-                      (1.0f - Setting::plateauThreshold);
-    const float pRaw = std::clamp(raw, 0.0f, 1.0f);
-    const float pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
-    const ClimateSample climate = ClimateSampler::sample(worldX, worldZ);
-    const BiomeBlend blend = BiomeManager::getBlend(terrain, climate, pDepth);
-
-    // Match the normal biome surface pattern: top block at surface, middle
-    // block for 3 blocks below, and Stone deeper underground.
-    int top = 0;
-    const int rawTop = sampleRawContinentHeight(worldX, worldZ);
-    if (rawTop > 0)
+    // The transition band calls this once per Y block of a column. Cache the
+    // column's blend, top height, family and rock patch so terrain/climate
+    // noise is not re-evaluated hundreds of times for the same (X,Z).
+    static thread_local int cachedX = std::numeric_limits<int>::min();
+    static thread_local int cachedZ = std::numeric_limits<int>::min();
+    static thread_local uint32_t cachedSeed = 0;
+    static thread_local BiomeBlend cachedBlend{};
+    static thread_local BiomeFamily cachedFamily = BiomeFamily::Plains;
+    static thread_local float cachedPatch = 0.5f;
+    static thread_local int cachedTop = 0;
+    const uint32_t seed = static_cast<uint32_t>(Setting::seed);
+    if (worldX != cachedX || worldZ != cachedZ || seed != cachedSeed)
     {
-        const VolcanicColumnSample volc = VolcanicMountain::sampleColumn(worldX, worldZ);
-        top = VolcanicMountain::applyTerrainHeight(rawTop, volc);
+        cachedX = worldX;
+        cachedZ = worldZ;
+        cachedSeed = seed;
+        const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
+        const float raw = (terrain.plateau - Setting::plateauThreshold) /
+                          (1.0f - Setting::plateauThreshold);
+        const float pRaw = std::clamp(raw, 0.0f, 1.0f);
+        const float pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
+        const ClimateSample climate = ClimateSampler::sample(worldX, worldZ);
+        cachedBlend = BiomeManager::getBlend(terrain, climate, pDepth);
+        cachedFamily = BiomeManager::blendFamily(cachedBlend);
+        cachedPatch = RockPalette::bodyPatch(worldX, worldZ);
+
+        // Match the normal biome surface pattern: top block at surface,
+        // middle block for 3 blocks below, and Stone deeper underground.
+        cachedTop = 0;
+        const int rawTop = sampleRawContinentHeight(worldX, worldZ);
+        if (rawTop > 0)
+        {
+            const VolcanicColumnSample volc = VolcanicMountain::sampleColumn(worldX, worldZ);
+            cachedTop = VolcanicMountain::applyTerrainHeight(rawTop, volc);
+        }
     }
+
+    const int top = cachedTop;
     if (y >= top)
-        return BiomeManager::blendedTopBlock(blend, worldX, worldZ);
+        return BiomeManager::blendedTopBlock(cachedBlend, worldX, worldZ);
     if (y >= top - 3)
-        return BiomeManager::blendedMiddleBlock(blend, worldX, worldZ);
+        return BiomeManager::blendedMiddleBlock(cachedBlend, worldX, worldZ);
     // Batuan gradasi kasar mengikuti family biome sekitar gunung vulkanik.
-    const BiomeFamily family = BiomeManager::blendFamily(blend);
-    const float patch = RockPalette::bodyPatch(worldX, worldZ);
-    if (family == BiomeFamily::Mountain)
-        return RockPalette::mountainBodyBlock(worldX, worldZ, y, top, patch);
-    if (family == BiomeFamily::Desert)
-        return RockPalette::desertBodyBlock(worldX, worldZ, y, top, patch);
-    return RockPalette::plainsBodyBlock(worldX, worldZ, y, top, patch);
+    if (cachedFamily == BiomeFamily::Mountain)
+        return RockPalette::mountainBodyBlock(worldX, worldZ, y, top, cachedPatch);
+    if (cachedFamily == BiomeFamily::Desert)
+        return RockPalette::desertBodyBlock(worldX, worldZ, y, top, cachedPatch);
+    return RockPalette::plainsBodyBlock(worldX, worldZ, y, top, cachedPatch);
+}
+
+// Transition-band block-mix roll depends only on the world column, not on Y.
+template <uint32_t Salt>
+float transitionRollCached(int worldX, int worldZ)
+{
+    static thread_local int cachedX = std::numeric_limits<int>::min();
+    static thread_local int cachedZ = std::numeric_limits<int>::min();
+    static thread_local uint32_t cachedSeed = 0;
+    static thread_local float cachedRoll = 0.0f;
+    const uint32_t seed = static_cast<uint32_t>(Setting::seed);
+    if (worldX == cachedX && worldZ == cachedZ && seed == cachedSeed)
+        return cachedRoll;
+    const float white = hashVolcanicFloat(worldX, worldZ, seed + Salt);
+    const float cluster = (FBMNoise::generate(
+        static_cast<float>(worldX) * Setting::biomeBlendNoiseScale,
+        static_cast<float>(worldZ) * Setting::biomeBlendNoiseScale,
+        2, 0.5f, 1.0f, static_cast<int>(seed + Salt + 1u)) + 1.0f) * 0.5f;
+    cachedX = worldX;
+    cachedZ = worldZ;
+    cachedSeed = seed;
+    cachedRoll = std::clamp(white * 0.72f + cluster * 0.28f, 0.0f, 0.9999f);
+    return cachedRoll;
 }
 
 BlockType sampleHellRockBlock(int worldX, int worldZ, int y, uint32_t seed)
@@ -972,9 +1014,10 @@ VolcanicLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
 
 const VolcanicLayout &getLayout(int cellX, int cellZ, uint32_t seedBase)
 {
-    // A chunk (or a LOD column scan) can straddle up to four macro cells, so
-    // keep a small per-thread ring of built layouts instead of rebuilding the
-    // costly peak search every time the cell index alternates.
+    // Direct-mapped per-thread cache. A chunk/LOD/overlay scan touches a 3x3
+    // neighbourhood of 1100-block macro cells; a tiny ring cache thrashes and
+    // rebuilds the costly layout hundreds of times per cold region. Direct
+    // mapping keeps lookups O(1) and large enough to retain the neighbourhood.
     struct Entry
     {
         int cellX = 0;
@@ -983,19 +1026,38 @@ const VolcanicLayout &getLayout(int cellX, int cellZ, uint32_t seedBase)
         bool valid = false;
         VolcanicLayout layout{};
     };
-    constexpr int kLayoutCacheSize = 16;
-    static thread_local Entry cache[kLayoutCacheSize];
-    static thread_local int nextSlot = 0;
+    // 4-way set-associative: a direct-mapped cache thrashes whenever two
+    // cells of the 3x3 sampling neighbourhood collide, which is catastrophic
+    // for expensive layouts. 64 sets x 4 ways keeps lookups O(1) and holds
+    // every cell a chunk/LOD scan can touch at once.
+    constexpr int kSets = 64;
+    constexpr int kWays = 4;
+    static thread_local Entry cache[kSets][kWays];
+    static thread_local unsigned char nextWay[kSets];
 
-    for (int i = 0; i < kLayoutCacheSize; ++i)
+    const uint32_t h = hashVolcanicCoords(cellX, cellZ, seedBase) ^
+                       (seedBase * 0x9e3779b1u);
+    const int setIdx = static_cast<int>(h & (kSets - 1));
+    Entry *set = cache[setIdx];
+    for (int w = 0; w < kWays; ++w)
     {
-        const Entry &e = cache[i];
-        if (e.valid && e.cellX == cellX && e.cellZ == cellZ && e.seed == seedBase)
+        Entry &e = set[w];
+        if (e.valid && e.cellX == cellX && e.cellZ == cellZ &&
+            e.seed == seedBase)
             return e.layout;
     }
 
-    Entry &slot = cache[nextSlot];
-    nextSlot = (nextSlot + 1) % kLayoutCacheSize;
+    int way = nextWay[setIdx]++ & (kWays - 1);
+    // Prefer an empty way if one exists.
+    for (int w = 0; w < kWays; ++w)
+    {
+        if (!set[w].valid)
+        {
+            way = w;
+            break;
+        }
+    }
+    Entry &slot = set[way];
     slot.cellX = cellX;
     slot.cellZ = cellZ;
     slot.seed = seedBase;
@@ -1133,6 +1195,37 @@ VolcanicColumnSample VolcanicMountain::sampleColumn(int worldX, int worldZ)
     return cached;
 }
 
+bool VolcanicMountain::mayCoverColumn(int worldX, int worldZ)
+{
+    const uint32_t seedBase = static_cast<uint32_t>(Setting::seed);
+    const float cellSize = Setting::volcanicMountainCellSize;
+    const int baseCellX = static_cast<int>(std::floor(static_cast<float>(worldX) / cellSize));
+    const int baseCellZ = static_cast<int>(std::floor(static_cast<float>(worldZ) / cellSize));
+    const float maxWarp = Setting::volcanicMountainWarpStrength * 1.4143f;
+
+    for (int dcz = -1; dcz <= 1; ++dcz)
+    {
+        for (int dcx = -1; dcx <= 1; ++dcx)
+        {
+            const VolcanicLayout &layout = getLayout(baseCellX + dcx, baseCellZ + dcz, seedBase);
+            if (!layout.spawned)
+                continue;
+            const float dx = static_cast<float>(worldX) - layout.centerX;
+            const float dz = static_cast<float>(worldZ) - layout.centerZ;
+            // effOuter <= outerRadius * (0.86 + 0.22) = 1.08 * outerRadius.
+            const float maxR = layout.outerRadius * 1.08f + maxWarp + 1.5f;
+            if (dx * dx + dz * dz <= maxR * maxR)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool VolcanicMountain::isActiveAt(int worldX, int worldZ)
+{
+    return mayCoverColumn(worldX, worldZ) && getMask(worldX, worldZ) > 0.0f;
+}
+
 float VolcanicMountain::getMask(int worldX, int worldZ)
 {
     return sampleColumn(worldX, worldZ).mask;
@@ -1188,12 +1281,7 @@ BlockType VolcanicMountain::sampleBodyBlock(int worldX, int worldZ, int y, float
 
     // Transition band: scatter hell blocks into the surrounding biome's blocks
     // with probability proportional to mask (dense near core, sparse outward).
-    const float white = hashVolcanicFloat(worldX, worldZ, seed + 9615u);
-    const float cluster = (FBMNoise::generate(
-        static_cast<float>(worldX) * Setting::biomeBlendNoiseScale,
-        static_cast<float>(worldZ) * Setting::biomeBlendNoiseScale,
-        2, 0.5f, 1.0f, static_cast<int>(seed + 9616u)) + 1.0f) * 0.5f;
-    const float roll = std::clamp(white * 0.72f + cluster * 0.28f, 0.0f, 0.9999f);
+    const float roll = transitionRollCached<9615u>(worldX, worldZ);
 
     if (roll < mask)
         return sampleHellRockBlock(worldX, worldZ, y, seed);
@@ -1235,7 +1323,11 @@ BlockType VolcanicMountain::sampleSolidBlock(int worldX, int worldZ, int y)
     if (s.hasStomach)
     {
         if (y == s.stomachFloorY)
+        {
+            if (sampleStomachFloorLiquid(worldX, worldZ) != LiquidType::None)
+                return BlockType::Air;
             return sampleStomachFloorBlock(worldX, worldZ);
+        }
         if (y > s.stomachFloorY && y < s.stomachCeilingY)
             return BlockType::Air;
     }
@@ -1246,7 +1338,7 @@ BlockType VolcanicMountain::sampleSolidBlock(int worldX, int worldZ, int y)
     return BlockType::Stone;
 }
 
-BlockType VolcanicMountain::sampleStomachFloorBlock(int worldX, int worldZ)
+static float stomachFloorValue(int worldX, int worldZ)
 {
     const uint32_t seed = static_cast<uint32_t>(Setting::seed);
     const float crust = 0.5f + 0.5f * FBMNoise::generate(
@@ -1254,10 +1346,12 @@ BlockType VolcanicMountain::sampleStomachFloorBlock(int worldX, int worldZ)
         static_cast<float>(worldZ) * 0.045f,
         2, 0.5f, 1.0f, static_cast<int>(seed + 9640u));
     const float detail = hashVolcanicFloat(worldX, worldZ, seed + 9641u);
-    const float val = crust * 0.80f + detail * 0.20f;
+    return crust * 0.80f + detail * 0.20f;
+}
 
-    if (val < 0.55f)
-        return BlockType::Lava;
+BlockType VolcanicMountain::sampleStomachFloorBlock(int worldX, int worldZ)
+{
+    const float val = stomachFloorValue(worldX, worldZ);
     if (val < 0.70f)
         return BlockType::Obsidian;
     if (val < 0.80f)
@@ -1265,4 +1359,11 @@ BlockType VolcanicMountain::sampleStomachFloorBlock(int worldX, int worldZ)
     if (val < 0.92f)
         return BlockType::Scoria;
     return BlockType::SulfurStone;
+}
+
+LiquidType VolcanicMountain::sampleStomachFloorLiquid(int worldX, int worldZ)
+{
+    if (stomachFloorValue(worldX, worldZ) < 0.55f)
+        return LiquidType::Lava;
+    return LiquidType::None;
 }

@@ -73,6 +73,8 @@ add_executable(doofus
 
     # world
     src/world/Chunk.cpp
+    src/world/liquid/LiquidStorage.cpp
+    src/world/liquid/LiquidDynamics.cpp
     src/world/noise/Noise.cpp
     src/world/noise/PerlinNoise.cpp
     src/world/noise/CellularNoise.cpp
@@ -99,6 +101,7 @@ add_executable(doofus
     src/world/terrain/TerrainSampler.cpp
     src/world/terrain/HellTerrain.cpp
     src/world/terrain/ContinentTerrain.cpp
+    src/world/terrain/ContinentLakes.cpp
     src/world/terrain/VolcanicMountain.cpp
     src/world/terrain/FrostMountain.cpp
     src/world/terrain/DesertSpike.cpp

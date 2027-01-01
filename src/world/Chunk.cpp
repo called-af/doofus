@@ -12,6 +12,23 @@ Chunk::Chunk(int x, int z, World *worldPtr) {
   world = worldPtr;
 }
 
+
+void Chunk::sanitizeLiquids() {
+    if (!liquids.hasAny())
+        return;
+    for (int x = 0; x < SIZE; ++x) {
+        for (int z = 0; z < SIZE; ++z) {
+            const LiquidStorage::Column col = liquids.column(x, z);
+            for (int i = 0; i < col.runCount; ++i) {
+                const LiquidStorage::Run &r = col.runs[i];
+                for (int y = r.bottomY; y <= r.topY; ++y) {
+                    if (getBlock(x, y, z) != BlockType::Air)
+                        setLiquid(x, y, z, LiquidType::None);
+                }
+            }
+        }
+    }
+}
 void Chunk::generateMeshData() {
     vertices.clear();
     pendingVertices.clear();

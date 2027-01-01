@@ -1944,7 +1944,12 @@ static bool isHellGrassSpot(int worldX, int worldZ)
     return dither < Setting::hellGrassMaxCoverage * bandWeight * clump;
 }
 
-BlockType HellTerrain::sampleSurfaceBlock(int worldX, int worldZ, float canyonRatio, float crackIntensity)
+struct HellSurfaceInfo {
+    BlockType solid;
+    bool lava;
+};
+
+static HellSurfaceInfo computeHellSurface(int worldX, int worldZ, float canyonRatio, float crackIntensity)
 {
     // Pillar Stone towers/outcrops: Stone with Basalt patches/cracks.
     // Non-tower columns fall through to the dynamic underlying hell biome.
@@ -1953,17 +1958,17 @@ BlockType HellTerrain::sampleSurfaceBlock(int worldX, int worldZ, float canyonRa
     if (pillar.extraHeight > 0)
     {
         if (pillar.spike)
-            return BlockType::Obsidian;
+            return {BlockType::Obsidian, false};
         if (pillar.crack)
-            return BlockType::Basalt;
-        return pillar.grassTop ? BlockType::Grass : BlockType::Stone;
+            return {BlockType::Basalt, false};
+        return {pillar.grassTop ? BlockType::Grass : BlockType::Stone, false};
     }
 
     // Grass is allowed sparingly on solid hell floor surfaces, never on lava
     // or cinder.
     auto finish = [&](BlockType material) -> BlockType
     {
-        if (material == BlockType::Lava || material == BlockType::Cinder)
+        if (material == BlockType::Cinder)
             return material;
         return isHellGrassSpot(worldX, worldZ) ? BlockType::Grass : material;
     };
@@ -2047,55 +2052,85 @@ BlockType HellTerrain::sampleSurfaceBlock(int worldX, int worldZ, float canyonRa
     if (canyonRatio > 0.35f && volcanicRockCrack > 0.76f &&
         blendedCrack < Setting::hellLavaCrackThreshold - blendDelta)
     {
-        return finish((hash < 0.72f) ? BlockType::Obsidian : BlockType::Ash);
+        return {finish((hash < 0.72f) ? BlockType::Obsidian : BlockType::Ash), false};
     }
 
     // 1. Transisi Cinder <-> Lava di pusat rekahan magma
     const float tLava = Setting::hellLavaCrackThreshold;
     if (blendedCrack >= tLava + blendDelta)
-        return BlockType::Lava;
+        return {BlockType::Obsidian, true};
     if (blendedCrack >= tLava - blendDelta)
     {
         float t = (blendedCrack - (tLava - blendDelta)) / (2.0f * blendDelta);
         float p = t * t * (3.0f - 2.0f * t); // smoothstep
-        return (hash < p) ? BlockType::Lava : BlockType::Cinder;
+        return {(hash < p) ? BlockType::Obsidian : BlockType::Cinder,
+                hash < p};
     }
 
     // 2. Transisi Obsidian <-> Cinder di tepian rekahan lava
     const float tCinder = Setting::hellCinderThreshold;
     if (blendedCrack >= tCinder + blendDelta)
-        return BlockType::Cinder;
+        return {BlockType::Cinder, false};
     if (blendedCrack >= tCinder - blendDelta)
     {
         float t = (blendedCrack - (tCinder - blendDelta)) / (2.0f * blendDelta);
         float p = t * t * (3.0f - 2.0f * t);
-        return finish((hash < p) ? BlockType::Cinder : BlockType::Obsidian);
+        return {finish((hash < p) ? BlockType::Cinder : BlockType::Obsidian), false};
     }
 
     // 3. Transisi Ash <-> Obsidian di area kerak lava yang mendingin
     const float tObsidian = Setting::hellObsidianThreshold;
     if (blendedCrack >= tObsidian + blendDelta)
-        return finish(BlockType::Obsidian);
+        return {finish(BlockType::Obsidian), false};
     if (blendedCrack >= tObsidian - blendDelta)
     {
         float t = (blendedCrack - (tObsidian - blendDelta)) / (2.0f * blendDelta);
         float p = t * t * (3.0f - 2.0f * t);
-        return finish((hash < p) ? BlockType::Obsidian : BlockType::Ash);
+        return {finish((hash < p) ? BlockType::Obsidian : BlockType::Ash), false};
     }
 
     // 4. Transisi Basalt <-> Ash di batas dataran abu vulkanik
     const float tAsh = Setting::hellAshThreshold;
     if (blendedCrack >= tAsh + blendDelta)
-        return finish(BlockType::Ash);
+        return {finish(BlockType::Ash), false};
     if (blendedCrack >= tAsh - blendDelta)
     {
         float t = (blendedCrack - (tAsh - blendDelta)) / (2.0f * blendDelta);
         float p = t * t * (3.0f - 2.0f * t);
-        return finish((hash < p) ? BlockType::Ash : BlockType::Basalt);
+        return {finish((hash < p) ? BlockType::Ash : BlockType::Basalt), false};
     }
 
     // 5. Kerak luar basalt
-    return finish(BlockType::Basalt);
+    return {finish(BlockType::Basalt), false};
+}
+
+BlockType HellTerrain::sampleSurfaceBlock(int worldX, int worldZ, float canyonRatio, float crackIntensity)
+{
+    const HellSurfaceInfo info = computeHellSurface(worldX, worldZ, canyonRatio, crackIntensity);
+    return info.solid;
+}
+
+LiquidType HellTerrain::sampleSurfaceLiquid(int worldX, int worldZ, float canyonRatio, float crackIntensity)
+{
+    const HellSurfaceInfo info = computeHellSurface(worldX, worldZ, canyonRatio, crackIntensity);
+    return info.lava ? LiquidType::Lava : LiquidType::None;
+}
+
+LiquidType HellTerrain::sampleLiquidAt(int worldX, int worldZ, int y)
+{
+    const int baseFloorY = sampleBaseHellFloorHeight(worldX, worldZ);
+    if (y != baseFloorY)
+        return LiquidType::None;
+
+    // Pillar columns replace the dynamic hell floor with solid stone.
+    const PillarColumnSample pillar = samplePillarColumn(
+        static_cast<float>(worldX), static_cast<float>(worldZ));
+    if (pillar.mask > 0.0f && pillar.extraHeight > 0)
+        return LiquidType::None;
+
+    float canyonRatio = getCanyonDepthRatio(static_cast<float>(worldX), static_cast<float>(worldZ));
+    float crackIntensity = getCrackIntensity(static_cast<float>(worldX), static_cast<float>(worldZ), canyonRatio);
+    return sampleSurfaceLiquid(worldX, worldZ, canyonRatio, crackIntensity);
 }
 
 BlockType HellTerrain::sampleBlock(int worldX, int worldZ, int surfaceHeight)
@@ -2138,8 +2173,10 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
     // The whole hell floor uses dynamic volcanic materials. Previously
     // non-canyon/non-basalt columns fell back to Stone, which generateSurface
     // then replaced with the normal biome top block (grass everywhere).
-    const BlockType surfaceMaterial = sampleSurfaceBlock(
+    const HellSurfaceInfo surfaceInfo = computeHellSurface(
         worldX, worldZ, materialRatio, crackIntensity);
+    const BlockType surfaceMaterial = surfaceInfo.solid;
+    const bool surfaceIsLava = surfaceInfo.lava;
     for (int y = 0; y <= baseFloorY; ++y)
     {
         const int depthFromSurface = baseFloorY - y;
@@ -2148,11 +2185,19 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
         // fissure, so normal stone never borders exposed lava directly.
         if (depthFromSurface >= 3)
             chunk.blocks[x][y][z] = dressHellBlock(worldX, worldZ, y, BlockType::Basalt);
-        else if (surfaceMaterial == BlockType::Lava)
-            chunk.blocks[x][y][z] = (depthFromSurface == 0)
-                ? BlockType::Lava
-                : dressHellBlock(worldX, worldZ, y,
-                                 (depthFromSurface == 1 ? BlockType::Obsidian : BlockType::Ash));
+        else if (surfaceIsLava)
+        {
+            if (depthFromSurface == 0)
+            {
+                // The liquid surface lives in liquid storage, not blocks.
+                chunk.blocks[x][y][z] = BlockType::Air;
+                chunk.setLiquidSource(x, y, z, LiquidType::Lava);
+            }
+            else if (depthFromSurface == 1)
+                chunk.blocks[x][y][z] = dressHellBlock(worldX, worldZ, y, BlockType::Obsidian);
+            else
+                chunk.blocks[x][y][z] = dressHellBlock(worldX, worldZ, y, BlockType::Ash);
+        }
         else if (depthFromSurface == 0)
             chunk.blocks[x][y][z] = surfaceMaterial;
         else if (depthFromSurface == 1 &&
@@ -2162,26 +2207,10 @@ void HellTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX, int
             chunk.blocks[x][y][z] = dressHellBlock(worldX, worldZ, y, BlockType::Basalt);
     }
 
-    // Spires and Jagged Crags on solid crust plates. For pillar-biome columns
-    // sampleBaseHellFloorHeight already accounts for the spire height.
-    if (pillar.mask <= 0.0f && canyonRatio > 0.35f && crackIntensity < 0.25f)
-    {
-        const float spikeNoise = RidgeNoise::generate(
-            worldX * Setting::hellSpikeNoiseScale, worldZ * Setting::hellSpikeNoiseScale, 2, 0.5f, 0.05f, Setting::seed + 666);
-        if (spikeNoise > 0.58f)
-        {
-            int spikeHeight = baseFloorY + static_cast<int>((spikeNoise - 0.58f) * 45.0f);
-            spikeHeight = std::min(spikeHeight, Setting::hellCanyonRimY - 4);
-            for (int y = baseFloorY + 1; y <= spikeHeight; ++y)
-            {
-                chunk.blocks[x][y][z] = dressHellBlock(
-                    worldX, worldZ, y,
-                    (spikeNoise > 0.72f) ? BlockType::Obsidian : BlockType::Basalt);
-            }
-            if (spikeHeight > baseFloorY)
-                baseFloorY = spikeHeight;
-        }
-    }
+    // Spires and Jagged Crags on solid crust plates are already folded into
+    // sampleBaseHellFloorHeight(), which raised baseFloorY before the fill
+    // loop above. Do not add the spike height a second time here: generation
+    // and sampleFloorHeight() must agree on the exact hell floor height.
 
     // Hell Pillar Stone towers: solid stone from the underlying dynamic floor
     // upward. Crack columns are pure basalt veins recessed by one block; the

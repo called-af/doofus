@@ -15,6 +15,11 @@ public:
     static int stemBottomY(int worldX, int worldZ, int baseFloorY);
     static bool isStemSolidAt(int worldX, int worldZ, int y, float pDepth,
                               int stemBottom, int stemTop);
+    // Dithers the lower stem material from hell rock into normal continent
+    // body rock so the base fades into the hell floor instead of meeting it
+    // with a hard material/visual cut. Shared by voxel generation and LOD.
+    static BlockType blendBaseBlock(int worldX, int worldZ, int y, int baseFloorY,
+                                    float pDepth, BlockType normalBlock);
     static int estimateBodyBottom(int topHeight, float pDepth, int worldX = 0, int worldZ = 0);
     static int applyErosion(int h, const TerrainSample &t);
     static bool isSolidAt(int worldX, int worldZ, int y, const TerrainSample &t, int baseFloorY);

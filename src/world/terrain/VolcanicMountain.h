@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../block/BlockType.h"
+#include "../liquid/LiquidType.h"
 
 // Maximum disjoint vertical spike intervals tracked for one world column.
 static constexpr int kMaxVolcanicSpikeSpans = 8;
@@ -66,6 +67,10 @@ public:
     static VolcanicColumnSample sampleColumn(int worldX, int worldZ);
 
     static float getMask(int worldX, int worldZ);
+    // Cheap broad-phase test: true only when a spawned layout footprint
+    // could possibly reach this column.
+    static bool mayCoverColumn(int worldX, int worldZ);
+    static bool isActiveAt(int worldX, int worldZ);
     static bool isHollow(int worldX, int worldZ);
 
     // True when a spawned volcanic mountain layout center lies within
@@ -82,4 +87,5 @@ public:
     static BlockType sampleSpikeBlock(int worldX, int worldZ, int y, int spikeTopY);
     static BlockType sampleSolidBlock(int worldX, int worldZ, int y);
     static BlockType sampleStomachFloorBlock(int worldX, int worldZ);
+    static LiquidType sampleStomachFloorLiquid(int worldX, int worldZ);
 };

@@ -74,6 +74,9 @@ void Scene::init()
             "assets/textures/schist.png",         // Layer 36 — Schist (mountain slope)
             "assets/textures/gneiss.png",         // Layer 37 — Gneiss (mountain mid)
             "assets/textures/summit_marble.png",   // Layer 38 — SummitMarble (mountain peak)
+            "assets/textures/palm_log.png",       // Layer 39 — PalmLog (oasis palm trunk)
+            "assets/textures/palm_leaves.png",    // Layer 40 — PalmLeaves (oasis palm fronds)
+            "assets/textures/coconut.png",        // Layer 41 — Coconut (oasis coconut)
         },
         16, true);
 
@@ -116,6 +119,53 @@ void Scene::init()
         snprintf(buf, sizeof(buf), "uPointLights[%d].color",     i); blockUniforms.uPointLightColor[i]     = glGetUniformLocation(shader->id, buf);
         snprintf(buf, sizeof(buf), "uPointLights[%d].radius",    i); blockUniforms.uPointLightRadius[i]    = glGetUniformLocation(shader->id, buf);
         snprintf(buf, sizeof(buf), "uPointLights[%d].intensity", i); blockUniforms.uPointLightIntensity[i] = glGetUniformLocation(shader->id, buf);
+    }
+
+    // Liquid property uniforms (shared by all vertex formats).
+    blockUniforms.uLiquidLayer = glGetUniformLocation(shader->id, "uLiquidLayer");
+    blockUniforms.uLiquidEmissive = glGetUniformLocation(shader->id, "uLiquidEmissive");
+    blockUniforms.uLiquidWave = glGetUniformLocation(shader->id, "uLiquidWave");
+    blockUniforms.uLiquidWaveFreq = glGetUniformLocation(shader->id, "uLiquidWaveFreq");
+    blockUniforms.uLiquidGlow = glGetUniformLocation(shader->id, "uLiquidGlow");
+    blockUniforms.uLiquidFogBlend = glGetUniformLocation(shader->id, "uLiquidFogBlend");
+    blockUniforms.uLiquidFogTint = glGetUniformLocation(shader->id, "uLiquidFogTint");
+
+    {
+        float layers[8] = {0};
+        float emissives[8] = {0};
+        float waves[8] = {0};
+        float waveFreqs[8] = {0};
+        float glows[8] = {0};
+        float fogBlends[8] = {0};
+        glm::vec3 fogTints[8] = {glm::vec3(1.0f)};
+        float fogTintValues[8 * 3] = {0};
+        for (int i = 0; i < kMaxLiquidTypes; ++i) {
+            const LiquidProperties &props = LiquidProperties::get(static_cast<LiquidType>(i));
+            layers[i] = (float)props.textureLayer;
+            emissives[i] = props.emissive;
+            waves[i] = props.wave;
+            waveFreqs[i] = props.waveFreq;
+            glows[i] = props.glow;
+            fogBlends[i] = props.fogBlend;
+            fogTints[i] = props.fogTint;
+            fogTintValues[i * 3 + 0] = props.fogTint.x;
+            fogTintValues[i * 3 + 1] = props.fogTint.y;
+            fogTintValues[i * 3 + 2] = props.fogTint.z;
+        }
+        if (blockUniforms.uLiquidLayer >= 0)
+            glUniform1fv(blockUniforms.uLiquidLayer, 8, layers);
+        if (blockUniforms.uLiquidEmissive >= 0)
+            glUniform1fv(blockUniforms.uLiquidEmissive, 8, emissives);
+        if (blockUniforms.uLiquidWave >= 0)
+            glUniform1fv(blockUniforms.uLiquidWave, 8, waves);
+        if (blockUniforms.uLiquidWaveFreq >= 0)
+            glUniform1fv(blockUniforms.uLiquidWaveFreq, 8, waveFreqs);
+        if (blockUniforms.uLiquidGlow >= 0)
+            glUniform1fv(blockUniforms.uLiquidGlow, 8, glows);
+        if (blockUniforms.uLiquidFogBlend >= 0)
+            glUniform1fv(blockUniforms.uLiquidFogBlend, 8, fogBlends);
+        if (blockUniforms.uLiquidFogTint >= 0)
+            glUniform3fv(blockUniforms.uLiquidFogTint, 8, fogTintValues);
     }
 
     skyUniforms.invProj = glGetUniformLocation(sky.shader->id, "invProj");
@@ -210,7 +260,7 @@ void Scene::update(float dt, SDL_Window *window)
     frustum.update(projection, view);
 
     // Pass FALSE as last argument (gameplay has started)
-    world.update(camera.position, camera.front, frustum, false);
+    world.update(camera.position, camera.front, frustum, false, dt);
 
     PhysicsSystem::update(playerTransform, playerRigidbody, world, dt);
 }

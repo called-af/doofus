@@ -2,7 +2,7 @@
 
 // Hell Lava Vein Biome
 BlockType HellLavaVeinBiome::getTopBlock() {
-    return BlockType::Lava;
+    return BlockType::Obsidian;
 }
 BlockType HellLavaVeinBiome::getMiddleBlock() {
     return BlockType::Obsidian;

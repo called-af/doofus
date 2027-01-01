@@ -1,5 +1,8 @@
 #include "GreedyMesher.h"
 #include "../Chunk.h"
+#include "../liquid/LiquidType.h"
+#include "../liquid/LiquidStorage.h"
+#include "../liquid/LiquidRenderer.h"
 #include "../climate/FoliageTint.h"
 #include <cmath>
 #include <iostream>
@@ -11,6 +14,8 @@ struct FaceMaskCell {
   BlockType blockType; // block type owning this face
   bool isBackFace;     // false = face faces +axis, true = faces -axis
   int textureLayerId;  // layer index in GL_TEXTURE_2D_ARRAY
+  LiquidType liquid;   // owning liquid when blockType == Air
+  bool lowerTopEdge;   // true on liquid side faces whose top is exposed to air
 };
 
 // Helper: push 1 vertex to the vertex buffer
@@ -18,7 +23,7 @@ struct FaceMaskCell {
 static inline void pushVertex(std::vector<float> &vertexBuffer, float x,
                               float y, float z, float u, float v,
                               float textureLayer, float light,
-                              float tintU, float tintV) {
+                              float tintU, float tintV, float liquid) {
   vertexBuffer.push_back(x);
   vertexBuffer.push_back(y);
   vertexBuffer.push_back(z);
@@ -32,6 +37,7 @@ static inline void pushVertex(std::vector<float> &vertexBuffer, float x,
 
   vertexBuffer.push_back(tintU);
   vertexBuffer.push_back(tintV);
+  vertexBuffer.push_back(liquid);
 }
 
 // Select the texture layer based on block type + face direction
@@ -50,8 +56,6 @@ static inline int getTextureLayerForFace(BlockType blockType, int faceAxis,
     return 4;
   if (blockType == BlockType::Basalt)
     return 5;
-  if (blockType == BlockType::Lava) 
-    return 6;
   if (blockType == BlockType::Obsidian)
     return 7;
   if (blockType == BlockType::Ash)
@@ -64,8 +68,6 @@ static inline int getTextureLayerForFace(BlockType blockType, int faceAxis,
     return 11;
   if (blockType == BlockType::Terracotta)
     return 12;
-  if (blockType == BlockType::Water)
-    return 13;
   if (blockType == BlockType::OakLog)
     return (faceAxis == 1) ? 15 : 14;
   if (blockType == BlockType::BirchLog)
@@ -116,6 +118,12 @@ static inline int getTextureLayerForFace(BlockType blockType, int faceAxis,
     return 37;
   if (blockType == BlockType::SummitMarble)
     return 38;
+  if (blockType == BlockType::PalmLog)
+    return 39;
+  if (blockType == BlockType::PalmLeaves)
+    return 40;
+  if (blockType == BlockType::Coconut)
+    return 41;
   return 0;
 }
 
@@ -125,7 +133,7 @@ static void emitQuad(std::vector<float> &vertexBuffer, float p0x, float p0y,
                      float p2y, float p2z, float p3x, float p3y, float p3z,
                      int faceAxis, bool isBackFace, int quadWidth,
                      int quadHeight, int textureLayerId, int uvOffsetU,
-                     int uvOffsetV) {
+                     int uvOffsetV, float liquid) {
   // Biome colormap tint uv — computed once per quad on the CPU (worker thread)
   // so the fragment shader never evaluates any noise.
   float tintU = 0.5f, tintV = 0.5f;
@@ -155,51 +163,51 @@ static void emitQuad(std::vector<float> &vertexBuffer, float p0x, float p0y,
 
   if (faceAxis == 1) {
     if (!isBackFace) {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v0, textureLayerId, light, tintU, tintV, liquid);
     } else {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v1, textureLayerId, light, tintU, tintV, liquid);
     }
   } else if (faceAxis == 2) {
     if (!isBackFace) {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, u1, v0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u0, v0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u1, v1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, u0, v1, textureLayerId, light, tintU, tintV, liquid);
     } else {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u1, v0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, u1, v1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u0, v1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, u1, v0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, u0, v1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, u0, v0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u1, v0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, u1, v1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u0, v1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, u1, v0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, u0, v1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, u0, v0, textureLayerId, light, tintU, tintV, liquid);
     }
   } else {
     if (!isBackFace) {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, v0, u1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, v1, u0, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, v0, u1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, v1, u0, textureLayerId, light, tintU, tintV, liquid);
     } else {
-      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p3x, p3y, p3z, v1, u0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV);
-      pushVertex(vertexBuffer, p1x, p1y, p1z, v0, u1, textureLayerId, light, tintU, tintV);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p3x, p3y, p3z, v1, u0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p0x, p0y, p0z, v0, u0, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p2x, p2y, p2z, v1, u1, textureLayerId, light, tintU, tintV, liquid);
+      pushVertex(vertexBuffer, p1x, p1y, p1z, v0, u1, textureLayerId, light, tintU, tintV, liquid);
     }
   }
 }
@@ -235,6 +243,55 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
     return BlockType::Air;
   };
 
+  auto getLiquidWithNeighbors = [&](int lx, int ly, int lz) -> LiquidType {
+    if (ly < 0 || ly >= Chunk::HEIGHT)
+      return LiquidType::None;
+
+    if (lx >= 0 && lx < Chunk::SIZE && lz >= 0 && lz < Chunk::SIZE)
+      return chunk.getLiquid(lx, ly, lz);
+
+    if (lx < 0)
+      return neighborNX ? neighborNX->getLiquid(lx + Chunk::SIZE, ly, lz)
+                        : LiquidType::None;
+    if (lx >= Chunk::SIZE)
+      return neighborPX ? neighborPX->getLiquid(lx - Chunk::SIZE, ly, lz)
+                        : LiquidType::None;
+
+    if (lz < 0)
+      return neighborNZ ? neighborNZ->getLiquid(lx, ly, lz + Chunk::SIZE)
+                        : LiquidType::None;
+    if (lz >= Chunk::SIZE)
+      return neighborPZ ? neighborPZ->getLiquid(lx, ly, lz - Chunk::SIZE)
+                        : LiquidType::None;
+
+    return LiquidType::None;
+  };
+
+  int minLiquidY = Chunk::HEIGHT;
+  int maxLiquidY = -1;
+  auto accumulateLiquidBounds = [&](const Chunk *c) {
+    if (!c || !c->liquids.hasAny())
+      return;
+    const int b = c->liquids.minY();
+    const int t = c->liquids.maxY();
+    if (b < minLiquidY) minLiquidY = b;
+    if (t > maxLiquidY) maxLiquidY = t;
+  };
+  accumulateLiquidBounds(&chunk);
+  accumulateLiquidBounds(neighborNX);
+  accumulateLiquidBounds(neighborPX);
+  accumulateLiquidBounds(neighborNZ);
+  accumulateLiquidBounds(neighborPZ);
+  const bool anyLiquid = (minLiquidY <= maxLiquidY);
+
+  auto cellKind = [](BlockType blockType, LiquidType liquid) -> int {
+    if (blockType != BlockType::Air)
+      return 2; // solid
+    if (liquid != LiquidType::None)
+      return 1; // liquid
+    return 0; // air
+  };
+
   FaceMaskCell faceMask[Chunk::SIZE * Chunk::HEIGHT * Chunk::SIZE];
   int chunkDimensions[3] = {Chunk::SIZE, Chunk::HEIGHT, Chunk::SIZE};
   int currentPos[3];
@@ -257,23 +314,53 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
              currentPos[uAxis]++) {
           BlockType blockA = getBlockWithNeighbors(currentPos[0], currentPos[1],
                                                    currentPos[2]);
-
           BlockType blockB =
               getBlockWithNeighbors(currentPos[0] + stepAlongAxis[0],
                                     currentPos[1] + stepAlongAxis[1],
                                     currentPos[2] + stepAlongAxis[2]);
 
-          bool isBlockASolid = (blockA != BlockType::Air);
-          bool isBlockBSolid = (blockB != BlockType::Air);
+          const int ay = currentPos[1];
+          const int by = currentPos[1] + stepAlongAxis[1];
+          LiquidType liquidA = (anyLiquid && blockA == BlockType::Air &&
+                                ay >= minLiquidY && ay <= maxLiquidY)
+              ? getLiquidWithNeighbors(currentPos[0], ay, currentPos[2])
+              : LiquidType::None;
+          LiquidType liquidB = (anyLiquid && blockB == BlockType::Air &&
+                                by >= minLiquidY && by <= maxLiquidY)
+              ? getLiquidWithNeighbors(currentPos[0] + stepAlongAxis[0], by,
+                                        currentPos[2] + stepAlongAxis[2])
+              : LiquidType::None;
 
-          if (isBlockASolid == isBlockBSolid) {
-            faceMask[maskIndex++] = {BlockType::Air, false, -1};
-          } else if (isBlockASolid) {
-            faceMask[maskIndex++] = {
-                blockA, false, getTextureLayerForFace(blockA, faceAxis, false)};
+          const int kindA = cellKind(blockA, liquidA);
+          const int kindB = cellKind(blockB, liquidB);
+
+          if (kindA != kindB || (kindA == 1 && liquidA != liquidB)) {
+            const bool ownerIsA = (kindA > kindB) ||
+                                  (kindA == 1 && kindB == 1 &&
+                                   static_cast<uint8_t>(liquidA) > static_cast<uint8_t>(liquidB));
+            int ownerKind = ownerIsA ? kindA : kindB;
+            bool ownerBack = !ownerIsA;
+            int ownerLayer;
+            BlockType ownerBlock = BlockType::Air;
+            LiquidType ownerLiquid = LiquidType::None;
+            bool lowerTop = false;
+            if (ownerKind == 2) {
+              ownerBlock = ownerIsA ? blockA : blockB;
+              ownerLayer = getTextureLayerForFace(ownerBlock, faceAxis, ownerBack);
+            } else {
+              ownerLiquid = ownerIsA ? liquidA : liquidB;
+              ownerLayer = LiquidProperties::get(ownerLiquid).textureLayer;
+              if (faceAxis != 1) {
+                const int ox = currentPos[0] + (ownerIsA ? 0 : stepAlongAxis[0]);
+                const int oy = currentPos[1] + (ownerIsA ? 0 : stepAlongAxis[1]);
+                const int oz = currentPos[2] + (ownerIsA ? 0 : stepAlongAxis[2]);
+                lowerTop = (getBlockWithNeighbors(ox, oy + 1, oz) == BlockType::Air &&
+                            getLiquidWithNeighbors(ox, oy + 1, oz) != ownerLiquid);
+              }
+            }
+            faceMask[maskIndex++] = {ownerBlock, ownerBack, ownerLayer, ownerLiquid, lowerTop};
           } else {
-            faceMask[maskIndex++] = {
-                blockB, true, getTextureLayerForFace(blockB, faceAxis, true)};
+            faceMask[maskIndex++] = {BlockType::Air, false, -1, LiquidType::None, false};
           }
         }
 
@@ -286,7 +373,8 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
       for (int vPos = 0; vPos < chunkDimensions[vAxis]; vPos++)
         for (int uPos = 0; uPos < chunkDimensions[uAxis];) {
           FaceMaskCell currentCell = faceMask[getMaskIndex(uPos, vPos)];
-          if (currentCell.blockType == BlockType::Air) {
+          if (currentCell.blockType == BlockType::Air &&
+              currentCell.liquid == LiquidType::None) {
             uPos++;
             continue;
           }
@@ -298,7 +386,9 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
                 faceMask[getMaskIndex(uPos + mergedWidth, vPos)];
             if (neighbor.blockType != currentCell.blockType ||
                 neighbor.isBackFace != currentCell.isBackFace ||
-                neighbor.textureLayerId != currentCell.textureLayerId)
+                neighbor.textureLayerId != currentCell.textureLayerId ||
+                neighbor.liquid != currentCell.liquid ||
+                neighbor.lowerTopEdge != currentCell.lowerTopEdge)
               break;
             mergedWidth++;
           }
@@ -313,7 +403,9 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
                   faceMask[getMaskIndex(uPos + col, vPos + mergedHeight)];
               if (neighbor.blockType != currentCell.blockType ||
                   neighbor.isBackFace != currentCell.isBackFace ||
-                  neighbor.textureLayerId != currentCell.textureLayerId) {
+                  neighbor.textureLayerId != currentCell.textureLayerId ||
+                  neighbor.liquid != currentCell.liquid ||
+                  neighbor.lowerTopEdge != currentCell.lowerTopEdge) {
                 canExpandDown = true;
                 break;
               }
@@ -345,6 +437,25 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
           float corner3y = corner0y + dvStep[1];
           float corner3z = corner0z + dvStep[2];
 
+          // Pull liquid top faces and exposed top edges of liquid side faces
+          // down slightly so the liquid looks recessed and stays seamless.
+          if (currentCell.liquid != LiquidType::None) {
+            const float offset = LiquidRenderer::surfaceYOffset(currentCell.liquid);
+            if (faceAxis == 1 && !currentCell.isBackFace) {
+              corner0y -= offset;
+              corner1y -= offset;
+              corner2y -= offset;
+              corner3y -= offset;
+            } else if (faceAxis != 1 && currentCell.lowerTopEdge) {
+              const float topY = std::max(std::max(corner0y, corner1y),
+                                          std::max(corner2y, corner3y));
+              if (corner0y == topY) corner0y -= offset;
+              if (corner1y == topY) corner1y -= offset;
+              if (corner2y == topY) corner2y -= offset;
+              if (corner3y == topY) corner3y -= offset;
+            }
+          }
+
           float chunkOffsetX = (float)(chunk.chunkX * Chunk::SIZE);
           float chunkOffsetZ = (float)(chunk.chunkZ * Chunk::SIZE);
 
@@ -371,12 +482,14 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
                    corner1y, corner1z, corner2x, corner2y, corner2z, corner3x,
                    corner3y, corner3z, faceAxis, currentCell.isBackFace,
                    mergedWidth, mergedHeight, currentCell.textureLayerId,
-                   worldU, worldV);
+                   worldU, worldV,
+                   currentCell.liquid == LiquidType::None
+                       ? 0.0f : static_cast<float>(currentCell.liquid));
 
           for (int v = 0; v < mergedHeight; v++) {
             for (int u = 0; u < mergedWidth; u++) {
               faceMask[getMaskIndex(uPos + u, vPos + v)] = {BlockType::Air,
-                                                            false, -1};
+                                                            false, -1, LiquidType::None, false};
             }
           }
 

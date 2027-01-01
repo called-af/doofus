@@ -77,6 +77,14 @@ private:
     GLint uPointLightColor[8]     = {};
     GLint uPointLightRadius[8]    = {};
     GLint uPointLightIntensity[8] = {};
+    // Liquid property arrays (indexed by LiquidType)
+    GLint uLiquidLayer = -1;
+    GLint uLiquidEmissive = -1;
+    GLint uLiquidWave = -1;
+    GLint uLiquidWaveFreq = -1;
+    GLint uLiquidGlow = -1;
+    GLint uLiquidFogBlend = -1;
+    GLint uLiquidFogTint = -1;
   } blockUniforms;
 
   struct SkyShaderUniforms {

@@ -2,6 +2,8 @@
 
 #include "../renderer/Frustum.h"
 #include "Chunk.h"
+#include "liquid/LiquidType.h"
+#include "liquid/LiquidDynamics.h"
 #include "ChunkWorker.h"
 #include "../renderer/opengl/Shader.h"
 #include "../renderer/OcclusionCulling.h"
@@ -22,7 +24,7 @@ public:
 
     // Called every frame from Scene::update() — updates chunk & LOD state
     void update(glm::vec3 cameraPos, glm::vec3 cameraFront,
-                const Frustum& frustum, bool isLoading);
+                const Frustum& frustum, bool isLoading, float dt = 0.0f);
 
     // Draw all full-detail chunks visible within the frustum
     void draw(const glm::vec3& cameraPos, const glm::vec3& cameraFront,
@@ -41,6 +43,19 @@ public:
     bool isSolid(int x, int y, int z);
     int  getHeight(int x, int z);
     void setBlock(int x, int y, int z, BlockType type);
+
+    //  Liquid operations (separate storage, never BlockType)
+    LiquidType getLiquid(int x, int y, int z);
+    uint8_t    getLiquidLevel(int x, int y, int z);
+    void       setLiquid(int x, int y, int z, LiquidType type);
+    void       setLiquidLevel(int x, int y, int z, LiquidType type, uint8_t level);
+
+    // Mark a cell as a permanent source (terrain-placed; never drained).
+    // TerrainGenerator calls this instead of setLiquid for all static liquid.
+    void setLiquidSource(int x, int y, int z, LiquidType type);
+
+    // Returns true if the cell at (x,y,z) is a permanent source cell.
+    bool isLiquidSource(int x, int y, int z);
 
     //  Chunk access 
     Chunk*                  getChunk(int chunkX, int chunkZ);
@@ -100,6 +115,7 @@ private:
     std::vector<long long>                  remeshQueue;
 
     std::unique_ptr<ChunkWorker> worker;
+    LiquidDynamics liquidDynamics;
 
     //  Shader uniform cache (avoid glGetUniformLocation every frame) ─
     GLint uIsLODLoc       = -1;

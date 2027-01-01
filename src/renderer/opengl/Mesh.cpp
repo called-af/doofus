@@ -20,10 +20,10 @@ Mesh::Mesh(const float *vertices, unsigned int size,
 }
 
 void Mesh::setupVertexArray(const float *vertices, unsigned int size) {
-  // Vertex layout: [x, y, z, u, v, textureLayer, light, tintU, tintV]
-  constexpr int FLOATS_PER_VERTEX = 9;
+  // Vertex layout: [x, y, z, u, v, textureLayer, light, tintU, tintV, liquid]
+  constexpr int FLOATS_PER_VERTEX = 10;
 
-  vertexCount = size / (FLOATS_PER_VERTEX * sizeof(float));
+  vertexCount = size / (10 * sizeof(float));
   bufferCapacity = size;
 
   glGenVertexArrays(1, &VAO);
@@ -58,11 +58,16 @@ void Mesh::setupVertexArray(const float *vertices, unsigned int size) {
                         (void *)(7 * sizeof(float)));
   glEnableVertexAttribArray(4);
 
+  // liquid id (0 = solid, otherwise LiquidType)
+  glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, FLOATS_PER_VERTEX * sizeof(float),
+                        (void *)(9 * sizeof(float)));
+  glEnableVertexAttribArray(5);
+
   glBindVertexArray(0);
 }
 
 void Mesh::update(const float *vertices, unsigned int size) {
-  vertexCount = size / (9 * sizeof(float));
+  vertexCount = size / (10 * sizeof(float));
 
   glBindBuffer(GL_ARRAY_BUFFER, VBO);
   if (size > bufferCapacity) {

@@ -57,6 +57,7 @@ class DesertSpike
 public:
     static DesertSpikeColumnSample sampleColumn(int worldX, int worldZ);
     static float getMask(int worldX, int worldZ);
+    static bool isActiveAt(int worldX, int worldZ);
 
     static int applyTerrainHeight(int rawHeight, const DesertSpikeColumnSample &sample);
 

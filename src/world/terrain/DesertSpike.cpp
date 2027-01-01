@@ -112,7 +112,7 @@ float sampleDesertWeight(int worldX, int worldZ, int &outRawH)
     if (outRawH <= 40)
         return 0.0f;
 
-    if (VolcanicMountain::getMask(worldX, worldZ) > 0.0f)
+    if (VolcanicMountain::isActiveAt(worldX, worldZ))
         return 0.0f;
 
     const float raw = (terrain.plateau - Setting::plateauThreshold) /
@@ -613,19 +613,33 @@ const DesertSpikeLayout &getLayout(int cellX, int cellZ, uint32_t seedBase)
         bool valid = false;
         DesertSpikeLayout layout{};
     };
-    constexpr int kLayoutCacheSize = 16;
-    static thread_local Entry cache[kLayoutCacheSize];
-    static thread_local int nextSlot = 0;
+    constexpr int kSets = 64;
+    constexpr int kWays = 4;
+    static thread_local Entry cache[kSets][kWays];
+    static thread_local unsigned char nextWay[kSets];
 
-    for (int i = 0; i < kLayoutCacheSize; ++i)
+    const uint32_t h = hashDesertCoords(cellX, cellZ, seedBase) ^
+                       (seedBase * 0x9e3779b1u);
+    const int setIdx = static_cast<int>(h & (kSets - 1));
+    Entry *set = cache[setIdx];
+    for (int w = 0; w < kWays; ++w)
     {
-        const Entry &e = cache[i];
-        if (e.valid && e.cellX == cellX && e.cellZ == cellZ && e.seed == seedBase)
+        Entry &e = set[w];
+        if (e.valid && e.cellX == cellX && e.cellZ == cellZ &&
+            e.seed == seedBase)
             return e.layout;
     }
 
-    Entry &slot = cache[nextSlot];
-    nextSlot = (nextSlot + 1) % kLayoutCacheSize;
+    int way = nextWay[setIdx]++ & (kWays - 1);
+    for (int w = 0; w < kWays; ++w)
+    {
+        if (!set[w].valid)
+        {
+            way = w;
+            break;
+        }
+    }
+    Entry &slot = set[way];
     slot.cellX = cellX;
     slot.cellZ = cellZ;
     slot.seed = seedBase;
@@ -732,6 +746,37 @@ DesertSpikeColumnSample DesertSpike::sampleColumn(int worldX, int worldZ)
 
     cached = out;
     return cached;
+}
+
+bool DesertSpike::isActiveAt(int worldX, int worldZ)
+{
+    const uint32_t seedBase = static_cast<uint32_t>(Setting::seed);
+    const float cellSize = Setting::desertSpikeCellSize;
+    const int baseCellX = static_cast<int>(std::floor(static_cast<float>(worldX) / cellSize));
+    const int baseCellZ = static_cast<int>(std::floor(static_cast<float>(worldZ) / cellSize));
+    const float maxWarp = Setting::desertSpikeWarpStrength * 1.4143f;
+
+    bool mayCover = false;
+    for (int dcz = -1; dcz <= 1 && !mayCover; ++dcz)
+    {
+        for (int dcx = -1; dcx <= 1; ++dcx)
+        {
+            const DesertSpikeLayout &layout = getLayout(baseCellX + dcx, baseCellZ + dcz, seedBase);
+            if (!layout.spawned)
+                continue;
+            const float dx = static_cast<float>(worldX) - layout.centerX;
+            const float dz = static_cast<float>(worldZ) - layout.centerZ;
+            const float maxR = layout.outerRadius * 1.10f + maxWarp + 2.0f;
+            if (dx * dx + dz * dz <= maxR * maxR)
+            {
+                mayCover = true;
+                break;
+            }
+        }
+    }
+    if (!mayCover)
+        return false;
+    return sampleColumn(worldX, worldZ).mask > 0.0f;
 }
 
 float DesertSpike::getMask(int worldX, int worldZ)

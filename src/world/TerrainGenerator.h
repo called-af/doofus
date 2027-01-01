@@ -8,6 +8,8 @@
 #include "terrain/FrostMountain.h"
 #include "terrain/DesertSpike.h"
 #include "terrain/DesertTerrain.h"
+#include "terrain/ContinentLakes.h"
+#include "liquid/LiquidType.h"
 #include "biome/BiomeManager.h"
 
 #include <array>
@@ -26,6 +28,8 @@ struct TerrainColumnSample
     float pDepth = 0.0f;   // smoothstep island depth (0=edge, 1=center)
     BlockType hellSurface = BlockType::Air;
     BlockType contSurface = BlockType::Air;
+    LiquidType hellLiquid = LiquidType::None;       // Hell surface can be lava
+    LiquidType stomachFloorLiquid = LiquidType::None; // Volcanic stomach lava
 
     // Volcanic Mountain overlays on the continent tier.
     float volcanicMask = 0.0f;
@@ -53,6 +57,9 @@ struct TerrainColumnSample
 
     // Desert sub-biome overlay (Canyon / Oasis / Mesa / Badlands).
     DesertTerrainColumnSample desertTerrain;
+
+    // Inland water-filled hollow (Mountain/Plains highlands only).
+    ContinentLakeColumnSample lake;
 };
 
 struct ColumnCache
@@ -80,6 +87,9 @@ struct ColumnCache
 
     // Desert sub-biome overlay (canyon carving, oasis lakes, mesa/badlands)
     DesertTerrainColumnSample desertTerrain;
+
+    // Inland water-filled hollow (Mountain/Plains highlands only)
+    ContinentLakeColumnSample lake;
 
     // Biome blend — dihitung sekali, dipakai ulang di generateSurface
     // ClimateSampler sudah include domain warp di dalamnya
@@ -113,6 +123,9 @@ public:
     static int sampleHeightAt(int worldX, int worldZ);
     static bool isSolidAt(int worldX, int worldZ, int y);
     static BlockType sampleBlockAt(int worldX, int worldZ, int y);
+
+    // Liquid query: returns the liquid occupying (x,y,z), or None.
+    static LiquidType sampleLiquidAt(int worldX, int worldZ, int y);
 
     // Standalone multi-tier samplers for LOD & physics
     static int sampleHellFloorAt(int worldX, int worldZ);

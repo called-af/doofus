@@ -25,6 +25,8 @@ struct FrostColumnSample
     float cirqueMask = 0.0f;  // 0..1 carved cirque bowl intensity
     float lakeMask = 0.0f;    // 0..1 frozen-lake flattening inside the cirque
     float canyonMask = 0.0f;  // 0..1 inter-arm valley depth (1 = deep canyon floor)
+    float boulderMask = 0.0f; // 0..1 rock outcrop/boulder profile at this column
+    float crackMask = 0.0f;   // 0..1 radial snow fracture around boulders
 
     int spikeSpanCount = 0;
     FrostSpikeSpan spikeSpans[kMaxFrostSpikeSpans];
@@ -67,6 +69,9 @@ public:
     static FrostColumnSample sampleColumn(int worldX, int worldZ);
 
     static float getMask(int worldX, int worldZ);
+    // Cheap broad-phase test before computing per-column frost noise.
+    static bool mayCoverColumn(int worldX, int worldZ);
+    static bool isActiveAt(int worldX, int worldZ);
 
     // Apply the frost union-of-mountains height on top of the raw continent
     // height. Returns rawHeight unchanged outside the frost biome.
@@ -75,10 +80,12 @@ public:
     // Material helpers shared by voxel generation, LOD meshing and queries.
     static BlockType sampleSurfaceBlock(int worldX, int worldZ, int topY,
                                         float mask, float cirque, float lake,
-                                        float canyon = 0.0f);
+                                        float canyon = 0.0f, float boulder = 0.0f,
+                                        float crack = 0.0f);
     static BlockType sampleVeneerBlock(int worldX, int worldZ, int y, int topY,
                                        float mask, float cirque, float lake,
-                                       float canyon = 0.0f);
+                                       float canyon = 0.0f, float boulder = 0.0f,
+                                       float crack = 0.0f);
     static BlockType sampleBodyBlock(int worldX, int worldZ, int y, int topY,
                                      float mask, float cirque,
                                      float canyon = 0.0f);

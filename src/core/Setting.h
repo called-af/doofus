@@ -152,6 +152,30 @@ public:
   static inline float mountainScale = 0.0002f;
   static inline int mountainHeight = 130;
 
+  // CONTINENT LAKES (water-filled hollows on Plains and Mountain)
+  static constexpr float continentLakeCellSize      = 220.0f;
+  static constexpr float continentLakeSpawnChance   = 0.86f;
+  static constexpr int   continentLakeMinRadius     = 28;
+  static constexpr int   continentLakeMaxRadius     = 74;
+  static constexpr int   continentLakeMinDepth      = 3;
+  static constexpr int   continentLakeMaxDepth      = 18;
+  static constexpr int   continentLakeMaxCarve      = 36;
+  static constexpr int   continentLakeMinHeight     = 48;
+  static constexpr int   continentLakeReliefMargin  = 4; // rim min >= center - margin
+  static constexpr int   continentLakeAvgRelief     = 1; // rim avg >= center + relief
+  static constexpr int   continentLakeSiteAttempts  = 16;
+
+  // MEGA INLAND SEA-LAKES (huge sea-like lakes filling very large Plains/Mountain hollows)
+  static constexpr float continentSeaLakeCellSize   = 680.0f;
+  static constexpr float continentSeaLakeSpawnChance = 0.78f;
+  static constexpr int   continentSeaLakeMinRadius  = 115;
+  static constexpr int   continentSeaLakeMaxRadius  = 215;
+  static constexpr int   continentSeaLakeMinDepth   = 14;
+  static constexpr int   continentSeaLakeMaxDepth   = 32;
+  static constexpr int   continentSeaLakeMaxCarve   = 56;
+  static constexpr int   continentSeaLakeMinRelief  = 8; // rim avg - center must be a big hollow
+  static constexpr int   continentSeaLakeAttempts   = 18;
+
   // VOLCANIC MOUNTAIN (hell-rock biome on tall continent peaks)
   // One roll per macro cell; only cells containing a tall peak qualify.
   // Slightly rarer and spaced farther apart than before.
@@ -237,16 +261,31 @@ public:
   static constexpr float frostMountainMaxRadius           = 380.0f;
   static constexpr float frostMountainWarpStrength        = 36.0f;
   static constexpr float frostMountainCoreFraction        = 0.55f;
-  static constexpr float frostMountainBlendWidth         = 0.40f;
-  // Single pointed summit — wider and gentler than volcanic (exponent 1.8
-  // keeps the foot very gradual, upper quarter steepens naturally).
-  // No flat summit cap (flatFraction near 0) so the tip tapers properly.
-  static constexpr float frostMountainCentralPeakHeight        = 210.0f;  // taller than volcanic (165)
-  static constexpr float frostMountainCentralPeakRadiusFactor  = 0.75f;   // wider base than volcanic (0.54)
-  static constexpr float frostMountainSummitFlatFraction       = 0.06f;   // almost no flat cap
-  static constexpr float frostMountainSummitExponent           = 1.80f;   // very gentle lower flank
+  static constexpr float frostMountainBlendWidth         = 0.45f;
+  // Broad, gently-sloping massif with a jagged multi-peak spine (inspired by
+  // alpine / Dragonspine silhouettes). The old smoothstep clipped almost the
+  // whole cone into a flat mesa; now the full radius tapers smoothly from a
+  // small walkable summit down to a long rounded foot.
+  static constexpr float frostMountainCentralPeakHeight        = 185.0f;  // taller than volcanic (165)
+  static constexpr float frostMountainCentralPeakRadiusFactor  = 0.90f;   // wide, gentle main cone
+  static constexpr float frostMountainSummitFlatFraction       = 0.05f;   // small walkable summit cap
+  static constexpr float frostMountainSummitExponent           = 1.45f;   // steep upper faces, gentle foot
   static constexpr float frostMountainMouthRadiusFactor        = 0.08f;
   static constexpr float frostMountainMouthDepth               = 6.0f;
+  // Broad pedestal dome under the summit chain: keeps the lower flanks long
+  // and soft so the mountain blends into surrounding Mountain/Plains.
+  static constexpr float frostMountainBaseDomeHeight           = 72.0f;
+  static constexpr float frostMountainBaseDomeRadiusFactor     = 1.04f;
+  // Jagged spine shoulders: lower peaks stepping down along a slightly curved
+  // ridge on both sides of the main summit.
+  static constexpr int   frostMountainSpinePeaksPerSide        = 2;
+  static constexpr float frostMountainSpineMinHeightFactor     = 0.56f;
+  static constexpr float frostMountainSpineMaxHeightFactor     = 0.82f;
+  static constexpr float frostMountainSpineMinRadiusFactor     = 0.34f;
+  static constexpr float frostMountainSpineMaxRadiusFactor     = 0.48f;
+  static constexpr float frostMountainSpineMinOffsetFactor     = 0.20f;
+  static constexpr float frostMountainSpineMaxOffsetFactor     = 0.42f;
+  static constexpr float frostMountainSpineCurveFactor         = 0.10f;
   // No satellite summits — single peak only.
   static constexpr int   frostMountainSatelliteMinCount   = 0;
   static constexpr int   frostMountainSatelliteMaxCount   = 0;
@@ -279,21 +318,37 @@ public:
   //   canyonWidth  — angular half-width of each canyon in radians
   //   canyonRadialFade — how far out from center the canyons are deep (0-1)
   static constexpr int   frostMountainArmCount         = 5;
-  static constexpr float frostMountainArmStrength      = 0.28f;
-  static constexpr float frostMountainCanyonDepth      = 0.50f;
+  static constexpr float frostMountainArmStrength      = 0.18f;
+  static constexpr float frostMountainCanyonDepth      = 0.34f;
   static constexpr float frostMountainCanyonWidth      = 0.50f;  // radians
   static constexpr float frostMountainCanyonRadialFade = 0.50f;
   // 5 rock ribs = one per arm, separated by spruce-floored canyons.
   static constexpr int   frostMountainRidgeCount    = 5;
-  static constexpr float frostMountainRidgeStrength = 0.20f;
+  static constexpr float frostMountainRidgeStrength = 0.15f;
   // Cirque bowl carved into one flank: ice-spike cluster sits at its head and
   // a flat frozen lake fills its floor.
   static constexpr float frostMountainCirqueHalfWidth = 0.62f;   // radians
   static constexpr float frostMountainCirqueInnerFrac = 0.34f;
   static constexpr float frostMountainCirqueOuterFrac = 0.80f;
-  static constexpr float frostMountainCirqueCarve     = 0.42f;
-  static constexpr float frostMountainLakeStart       = 0.58f;  // cirque mask where ice starts
-  static constexpr float frostMountainLakeFull         = 0.82f;  // cirque mask where lake is flat
+  static constexpr float frostMountainCirqueCarve     = 0.28f;
+  static constexpr float frostMountainLakeStart       = 0.48f;  // cirque mask where ice starts
+  static constexpr float frostMountainLakeFull         = 0.98f;  // cirque mask where lake is flat
+  // Clustered rock outcrops / boulders poking out of the snow slopes, with
+  // radial fracture cracks in the surrounding snow.
+  static constexpr float frostMountainBoulderClusterCellSize = 80.0f;
+  static constexpr float frostMountainBoulderClusterChance   = 0.74f;
+  static constexpr int   frostMountainBoulderClusterMinCount = 4;
+  static constexpr int   frostMountainBoulderClusterMaxCount = 8;
+  static constexpr float frostMountainBoulderClusterSpread   = 24.0f;
+  static constexpr float frostMountainBoulderMinRadius   = 4.0f;
+  static constexpr float frostMountainBoulderMaxRadius   = 16.0f;
+  static constexpr float frostMountainBoulderMinHeight   = 5.5f;
+  static constexpr float frostMountainBoulderMaxHeight   = 21.0f;
+  static constexpr float frostMountainBoulderHeightToRadius = 1.35f;
+  static constexpr float frostMountainBoulderMinOffset   = 35.0f;
+  static constexpr float frostMountainBoulderCrackReach  = 1.85f;
+  static constexpr float frostMountainBoulderCrackWidth  = 1.15f;
+  static constexpr float frostMountainBoulderCrackDepth  = 2.10f;
   // Ice spike cluster at the cirque head: one giant, a few medium, many small.
   static constexpr int   frostMountainGiantSpikeCount       = 1;
   static constexpr float frostMountainGiantSpikeMinHeight  = 62.0f;
@@ -393,9 +448,9 @@ public:
   static constexpr int   desertCanyonMaxDepth         = 72;
 
   // Oasis basins sit on high desert ground at the foot of mountains, with
-  // stepped terrace rings rising from the lake shelf toward the slope.
-  static constexpr float desertOasisMinRadius         = 66.0f;
-  static constexpr float desertOasisMaxRadius         = 92.0f;
+  // wide elongated Voronoi travertine pools, cascading waterfalls, and rim walls.
+  static constexpr float desertOasisMinRadius         = 86.0f;
+  static constexpr float desertOasisMaxRadius         = 118.0f;
   static constexpr int   desertOasisMinSurfaceY       = 150;
   static constexpr int   desertOasisMaxSurfaceY       = 330;
   static constexpr float desertOasisMaxPeaks          = 0.82f;
@@ -438,12 +493,12 @@ public:
 
   // Lebar zona transisi antar biome dalam satuan noise unit
   // Lebih besar = zona blend lebih lebar dan halus
-  static constexpr float mountainBlendWidth = 0.08f;
-  static constexpr float climateBlendWidth  = 0.035f;
+  static constexpr float mountainBlendWidth = 0.10f;
+  static constexpr float climateBlendWidth  = 0.055f;
   static constexpr float biomeBlendRadius   = 0.7f;
 
   // Scale noise untuk dithering blok di zona transisi
-  static constexpr float biomeBlendNoiseScale = 0.12f;
+  static constexpr float biomeBlendNoiseScale = 0.055f;
 
   // Di tepi island (pDepth < edgePlainsDepth), weight plains di-boost ke 1
   // pDepth range 0..1 (0=tepi, 1=tengah). Mengikuti batas zona edge terrain.
@@ -580,6 +635,24 @@ public:
   static constexpr float continentEdgeZoneDepth = 0.50f;
   static constexpr float islandEdgeHoleDepth = 0.50f;
   static constexpr float islandEdgeHoleCut = 0.18f;
+
+  // STEM OUTER TRIM
+  // The hourglass stem keeps its waist and central supporting foot, but its
+  // outermost flare is removed so the rough/holey continent rim stays only
+  // on the top body instead of hanging down near the hell floor.
+  static constexpr float islandStemEdgeDepth = 0.25f;
+  // Same waist threshold as before (1 - 0.55 * (1 - islandEdgeCutoff)),
+  // keeping the hourglass silhouette intact while trimming the outer skirt.
+  static constexpr float islandStemWaistDepth = 0.461f;
+  // Low smooth foot fillet around the stem base: widens the footprint into
+  // hell without a vertical cut, then ramps into the hourglass foot over
+  // islandStemBlendHeight blocks while rock noise fades out toward the floor.
+  static constexpr float islandStemBlendBand = 0.07f;
+  static constexpr int   islandStemBlendHeight = 12;
+  // Vertical material fade above the hell floor: the lowest stem blocks are
+  // mostly volcanic hell rock and dither into normal continent stone upward.
+  static constexpr int   continentBaseBlendHeight = 26;
+  static constexpr float continentBaseBlendStrength = 0.92f;
 
   // ISLAND RIM / SADDLE FILL
 

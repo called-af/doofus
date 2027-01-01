@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 // Per-Y rough gradient rock placement, shared by voxel generation and the LOD
 // mesher so both paths resolve identical materials for a world position.
@@ -39,8 +40,23 @@ inline float columnPatch(int wx, int wz, uint32_t salt)
     return std::clamp(0.5f + 0.5f * n, 0.0f, 0.9999f);
 }
 
-// Shared column patch used by terrain body placement.
-inline float bodyPatch(int wx, int wz) { return columnPatch(wx, wz, 8600u); }
+// Shared column patch used by terrain body placement. Cached per column
+// because voxel material loops call it once for every Y block of a column.
+inline float bodyPatch(int wx, int wz)
+{
+    static thread_local int lastWx = std::numeric_limits<int>::min();
+    static thread_local int lastWz = std::numeric_limits<int>::min();
+    static thread_local uint32_t lastSeed = 0;
+    static thread_local float lastValue = 0.5f;
+    const uint32_t seed = static_cast<uint32_t>(Setting::seed);
+    if (wx == lastWx && wz == lastWz && seed == lastSeed)
+        return lastValue;
+    lastWx = wx;
+    lastWz = wz;
+    lastSeed = seed;
+    lastValue = columnPatch(wx, wz, 8600u);
+    return lastValue;
+}
 
 // ── Snowline ───────────────────────────────────────────────────────────────
 // Salju/es hanya muncul di gunung yang puncaknya benar-benar tinggi.
@@ -167,8 +183,7 @@ inline BlockType desertBodyBlock(int wx, int wz, int y, int topY, float patch)
 // ── Hell / volcanic rock dressing (skoria, belerang, membara) ──────────────
 inline BlockType hellBodyBlock(int wx, int wz, int y, BlockType base, float patch)
 {
-    if (base == BlockType::Lava || base == BlockType::Water ||
-        base == BlockType::Grass || base == BlockType::Air)
+    if (base == BlockType::Grass || base == BlockType::Air)
         return base;
     if (y <= 4) return BlockType::Scoria;       // kerak tepi laut lava
     if (patch > 0.82f) return BlockType::SulfurStone; // vein belerang

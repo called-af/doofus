@@ -3,6 +3,7 @@
 #include "../Chunk.h"
 #include "../biome/Biome.h"
 #include "../block/BlockType.h"
+#include "../liquid/LiquidType.h"
 
 class HellTerrain
 {
@@ -20,6 +21,8 @@ public:
     static BlockType samplePillarBlockAt(int worldX, int worldZ, int y, int baseFloorY);
     static BlockType sampleBlock(int worldX, int worldZ, int surfaceHeight);
     static BlockType sampleSurfaceBlock(int worldX, int worldZ, float canyonRatio, float crackIntensity);
+    static LiquidType sampleSurfaceLiquid(int worldX, int worldZ, float canyonRatio, float crackIntensity);
+    static LiquidType sampleLiquidAt(int worldX, int worldZ, int y);
     static Biome* getBiome(int worldX, int worldZ);
 
     static void generateColumnBase(Chunk &chunk, int x, int z, int worldX, int worldZ,

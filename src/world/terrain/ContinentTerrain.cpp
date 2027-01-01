@@ -3,10 +3,42 @@
 #include "../noise/FBMNoise.h"
 #include "../noise/RidgeNoise.h"
 #include "../noise/Noise.h"
+#include "RockPalette.h"
 #include "../../core/Setting.h"
 
 #include <algorithm>
 #include <cmath>
+
+namespace
+{
+inline float smoothstep01(float value)
+{
+    const float t = std::clamp(value, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+BlockType pickHellBlendBlock(int worldX, int worldZ, int y,
+                             const float patch)
+{
+    const float pick = RockPalette::dither3(worldX, y, worldZ, 8441u);
+    BlockType base;
+    if (pick < 0.48f)
+        base = BlockType::Basalt;
+    else if (pick < 0.62f)
+        base = BlockType::Obsidian;
+    else if (pick < 0.74f)
+        base = BlockType::Ash;
+    else if (pick < 0.84f)
+        base = BlockType::Cinder;
+    else if (pick < 0.92f)
+        base = BlockType::Scoria;
+    else if (pick < 0.97f)
+        base = BlockType::SulfurStone;
+    else
+        base = BlockType::SmolderRock;
+    return RockPalette::hellBodyBlock(worldX, worldZ, y, base, patch);
+}
+} // namespace
 
 int ContinentTerrain::computeBaseHeight(const TerrainSample &t)
 {
@@ -175,28 +207,64 @@ bool ContinentTerrain::isStemSolidAt(int worldX, int worldZ, int y, float pDepth
     if (stemHeight <= 0)
         return false;
 
-    // The foot block always touches the hell floor, so even the thinnest rim
-    // columns stay connected instead of floating above hell.
-    if (y == stemBottom)
-        return true;
+    // Trim the outermost stem columns. Only the low foot fillet below may
+    // spill outward into the blend band; the rest stays trimmed.
+    const float edgeDepth = Setting::islandStemEdgeDepth;
+    const float blendBand = std::max(0.0f, Setting::islandStemBlendBand);
+    const float outerDepth = std::max(0.0f, edgeDepth - blendBand);
+    if (pDepth < outerDepth)
+        return false;
+
+    const int dy = y - stemBottom;
+    const int blendHeight = (blendBand > 0.0f)
+        ? std::min(std::max(1, Setting::islandStemBlendHeight),
+                   std::max(1, stemHeight / 2))
+        : 0;
+    if (pDepth < edgeDepth && dy >= blendHeight)
+        return false;
 
     const float tNorm =
-        static_cast<float>(y - stemBottom) / static_cast<float>(stemHeight);
+        static_cast<float>(dy) / static_cast<float>(stemHeight);
     const float midDist = std::abs(tNorm - 0.5f) * 2.0f;
 
-    constexpr float waistRatio = 0.55f;
-    const float shapeFactor =
-        waistRatio + (1.0f - waistRatio) * (midDist * midDist);
-    const float baseRequiredDepth =
-        1.0f - shapeFactor * (1.0f - Setting::islandEdgeCutoff);
+    // Keep the original hourglass waist depth while narrowing the flared ends
+    // to islandStemEdgeDepth instead of the full continent rim cutoff.
+    const float waistDepth = Setting::islandStemWaistDepth;
+    float baseRequiredDepth =
+        waistDepth + (edgeDepth - waistDepth) * (midDist * midDist);
 
-    // Noise only perturbs the threshold by at most [-0.11, +0.07]. Away from
-    // that narrow band the result is deterministic, so skip the expensive
-    // FBM/Ridge taps entirely. This is exact and removes most stem noise
-    // sampling during chunk generation, collision and LOD meshing.
-    if (pDepth >= baseRequiredDepth + 0.07f)
+    float noiseWeight = 1.0f;
+    if (blendHeight > 0 && dy < blendHeight)
+    {
+        // Single continuous foot fillet: at dy=0 the required depth is
+        // outerDepth (widest footprint, sitting one block above hell) and it
+        // ramps smoothly into the hourglass foot at dy=blendHeight. Heights
+        // therefore stay continuous across the old stem edge.
+        const float tBlend =
+            static_cast<float>(dy) / static_cast<float>(blendHeight);
+        const float tAtBlend =
+            static_cast<float>(blendHeight) / static_cast<float>(stemHeight);
+        const float midAtBlend = std::max(0.0f, 1.0f - 2.0f * tAtBlend);
+        const float reqAtBlend =
+            waistDepth + (edgeDepth - waistDepth) * (midAtBlend * midAtBlend);
+        const float footRequiredDepth =
+            outerDepth + (reqAtBlend - outerDepth) * tBlend;
+        baseRequiredDepth = std::min(baseRequiredDepth, footRequiredDepth);
+
+        // Fade rock noise out toward the floor so adjacent foot columns do
+        // not jump in height where they meet the hell floor.
+        noiseWeight = smoothstep01(tBlend);
+    }
+
+    // Noise only perturbs the threshold by at most [-0.11, +0.07] * weight.
+    // Away from that narrow band the result is deterministic, so skip the
+    // expensive FBM/Ridge taps entirely. Near the floor noiseWeight reaches
+    // zero and the foot shape is fully deterministic.
+    const float maxNoise = 0.07f * noiseWeight;
+    const float minNoise = -0.11f * noiseWeight;
+    if (pDepth >= baseRequiredDepth + maxNoise)
         return true;
-    if (pDepth < baseRequiredDepth - 0.11f)
+    if (pDepth < baseRequiredDepth + minNoise)
         return false;
 
     const float rockDetail =
@@ -207,7 +275,34 @@ bool ContinentTerrain::isStemSolidAt(int worldX, int worldZ, int y, float pDepth
                              static_cast<float>(worldZ + y * 2),
                              2, 0.5f, 0.03f, Setting::seed + 888) * 0.04f;
 
-    return pDepth >= baseRequiredDepth + rockDetail - verticalRidge;
+    return pDepth >= baseRequiredDepth +
+                          (rockDetail - verticalRidge) * noiseWeight;
+}
+
+BlockType ContinentTerrain::blendBaseBlock(int worldX, int worldZ, int y,
+                                           int baseFloorY, float pDepth,
+                                           BlockType normalBlock)
+{
+    (void)pDepth;
+    const int blendHeight = Setting::continentBaseBlendHeight;
+    if (blendHeight <= 0 || normalBlock == BlockType::Air ||
+        normalBlock == BlockType::Grass || normalBlock == BlockType::Dirt)
+        return normalBlock;
+
+    const int rise = y - (baseFloorY + 1);
+    if (rise < 0 || rise >= blendHeight)
+        return normalBlock;
+
+    // Bottom is mostly hell rock, fading upward into the normal continent
+    // material through per-block dithering (no flat horizontal seam).
+    const float t = 1.0f - static_cast<float>(rise) /
+                              static_cast<float>(blendHeight);
+    const float chance = smoothstep01(t) * Setting::continentBaseBlendStrength;
+    if (RockPalette::dither3(worldX, y, worldZ, 8440u) >= chance)
+        return normalBlock;
+
+    const float patch = RockPalette::bodyPatch(worldX, worldZ);
+    return pickHellBlendBlock(worldX, worldZ, y, patch);
 }
 
 int ContinentTerrain::sampleBodyBottomAt(int worldX, int worldZ, const TerrainSample &t, int baseFloorY)
@@ -267,15 +362,26 @@ void ContinentTerrain::generateColumnBase(Chunk &chunk, int x, int z, int worldX
 
     if (bodyBottom < h)
     {
+        const int blendTopY = baseFloorY + 1 + Setting::continentBaseBlendHeight;
         for (int y = bodyBottom; y <= h; ++y)
-            chunk.blocks[x][y][z] = BlockType::Stone;
+        {
+            chunk.blocks[x][y][z] = (y <= blendTopY)
+                ? blendBaseBlock(worldX, worldZ, y, baseFloorY, pDepth,
+                                 BlockType::Stone)
+                : BlockType::Stone;
+        }
 
         const int stemTop = bodyBottom;
         const int stemBottom = stemBottomY(worldX, worldZ, baseFloorY);
         for (int y = stemBottom; y < stemTop; ++y)
         {
             if (isStemSolidAt(worldX, worldZ, y, pDepth, stemBottom, stemTop))
-                chunk.blocks[x][y][z] = BlockType::Stone;
+            {
+                chunk.blocks[x][y][z] = (y <= blendTopY)
+                    ? blendBaseBlock(worldX, worldZ, y, baseFloorY, pDepth,
+                                     BlockType::Stone)
+                    : BlockType::Stone;
+            }
         }
     }
 }

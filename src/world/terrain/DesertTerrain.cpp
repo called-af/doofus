@@ -21,9 +21,20 @@ namespace
 {
 
 constexpr int kMaxOasisLakes = 3;
+constexpr int kMaxOasisPools = 28;
 constexpr int kMaxMesaButtes = 8;
 constexpr int kMaxBadlandsFins = 8;
 constexpr int kMaxCanyonArches = 3;
+
+struct OasisPoolCell
+{
+    float x = 0.0f;        // local offset X relative to centerX
+    float z = 0.0f;        // local offset Z relative to centerZ
+    float radius = 16.0f;  // nominal cell radius for depth scaling
+    int waterY = 120;      // flat water level for this pool
+    int depth = 3;         // max basin depth (2..5)
+    bool isIsland = false; // occasional dry green travertine island between pools
+};
 
 struct OasisLakeDef
 {
@@ -130,6 +141,16 @@ struct DesertFeatureLayout
     int oasisTierCount = 6;
     int oasisTierY[8]{};
     int oasisStyle = 0;
+    int oasisPaletteStyle = 0; // 0 = white travertine cascade (oasis1), 1 = terracotta rim (oasis)
+    float oasisCosO = 1.0f;
+    float oasisSinO = 0.0f;
+    float oasisStretchX = 1.65f; // elongated/wide along main axis
+    float oasisStretchZ = 0.72f; // narrower across perpendicular axis
+    float oasisBendAmp = 0.20f;  // organic S-curve bend so footprint is never round
+    float oasisBendFreq = 2.4f;
+    float oasisBendPhase = 0.0f;
+    int oasisPoolCount = 0;
+    OasisPoolCell oasisPools[kMaxOasisPools];
 
     // ── Mesa ───────────────────────────────────────────────────────────────
     int butteCount = 0;
@@ -197,7 +218,7 @@ float sampleDesertBaseWeight(int worldX, int worldZ, int &outRawH,
     if (outRawH <= 40)
         return 0.0f;
 
-    if (VolcanicMountain::getMask(worldX, worldZ) > 0.0f)
+    if (VolcanicMountain::isActiveAt(worldX, worldZ))
         return 0.0f;
 
     const float raw = (outTerrain.plateau - Setting::plateauThreshold) /
@@ -239,7 +260,7 @@ void applyNeighborMaterialBlend(int worldX, int worldZ,
         static_cast<float>(worldX) * 0.085f,
         static_cast<float>(worldZ) * 0.085f,
         static_cast<int>(seed + salt + 1u));
-    const float dither = std::clamp(white * 0.65f + cluster * 0.35f,
+    const float dither = std::clamp(white * 0.15f + cluster * 0.85f,
                                     0.0f, 0.9999f);
     if (dither >= blendT)
         return;
@@ -388,7 +409,7 @@ void extendCanyonToOpenings(DesertFeatureLayout &layout, float maxReach)
                 layout.centerX + ca * probeRadii[ri]));
             const int wz = static_cast<int>(std::floor(
                 layout.centerZ + sa * probeRadii[ri]));
-            if (VolcanicMountain::getMask(wx, wz) > 0.0f)
+            if (VolcanicMountain::isActiveAt(wx, wz))
             {
                 blocked = true;
                 break;
@@ -425,7 +446,7 @@ void extendCanyonToOpenings(DesertFeatureLayout &layout, float maxReach)
                 break;
             const int wx = static_cast<int>(std::floor(layout.centerX + px));
             const int wz = static_cast<int>(std::floor(layout.centerZ + pz));
-            if (VolcanicMountain::getMask(wx, wz) > 0.0f)
+            if (VolcanicMountain::isActiveAt(wx, wz))
                 break;
             lastFit = d;
         }
@@ -797,18 +818,85 @@ void evalCanyonColumn(const DesertFeatureLayout &layout, int worldX, int worldZ,
     }
 }
 
-float oasisBoundaryRadius(const DesertFeatureLayout &layout,
-                          int worldX, int worldZ, float dx, float dz)
+// Palette helper for oasis structural walls: layered travertine/gypsum
+// (oasis1 style) or layered terracotta/sandstone/gypsum (oasis style).
+BlockType oasisWallBlock(int worldX, int worldY, int worldZ,
+                         unsigned char variant, uint32_t seed)
 {
-    const float angle = std::atan2(dz, dx);
-    float shape = 0.89f
-        + 0.055f * std::sin(angle * 3.0f + layout.oasisPhaseA)
-        + 0.035f * std::sin(angle * 5.0f + layout.oasisPhaseB)
-        + 0.025f * std::sin(angle * 7.0f + layout.oasisPhaseC)
-        + 0.025f * Noise::smooth(static_cast<float>(worldX) * 0.032f,
-                                 static_cast<float>(worldZ) * 0.032f,
-                                 static_cast<int>(layout.seed + 9330u));
-    shape = std::clamp(shape, 0.78f, 1.0f);
+    const float strata = Noise::smooth(
+        static_cast<float>(worldX) * 0.045f,
+        static_cast<float>(worldZ) * 0.045f,
+        static_cast<int>(seed + 9803u));
+    const float band = static_cast<float>(worldY) * 0.35f + strata * 2.4f;
+    const float frac = band - std::floor(band);
+
+    if (variant == 1)
+    {
+        // Reference oasis.jpeg: warm terracotta/laterite/sandstone/gypsum layers.
+        if (frac < 0.30f) return BlockType::Terracotta;
+        if (frac < 0.52f) return BlockType::Laterite;
+        if (frac < 0.78f) return BlockType::Sandstone;
+        return BlockType::Gypsum;
+    }
+
+    // Reference oasis1.jpeg: bright cream/white travertine & gypsum walls.
+    if (frac < 0.45f) return BlockType::Travertine;
+    if (frac < 0.82f) return BlockType::Gypsum;
+    return BlockType::OasisMarble;
+}
+
+bool inOasisSpillwayNotch(const DesertFeatureLayout &layout,
+                          int a, int b, float qx, float qz)
+{
+    const int lo = std::min(a, b);
+    const int hi = std::max(a, b);
+    const OasisPoolCell &pa = layout.oasisPools[lo];
+    const OasisPoolCell &pb = layout.oasisPools[hi];
+    if (pa.isIsland || pb.isIsland)
+        return false;
+    if (pa.waterY == pb.waterY)
+        return false;
+
+    const float ex = pb.x - pa.x;
+    const float ez = pb.z - pa.z;
+    const float elen = std::sqrt(ex * ex + ez * ez);
+    if (elen < 1.0f)
+        return false;
+
+    // Place cascading spillways on most downhill rims (deterministic per pair).
+    if (hashFloat(lo * 31 + layout.cellX, hi * 17 + layout.cellZ, layout.seed + 9501u) > 0.78f)
+        return false;
+
+    const float nx = ex / elen;
+    const float nz = ez / elen;
+    const float tx = -nz;
+    const float tz = nx;
+
+    const float midX = 0.5f * (pa.x + pb.x);
+    const float midZ = 0.5f * (pa.z + pb.z);
+    const float off = (hashFloat(lo, hi, layout.seed + 9503u) - 0.5f) * 6.0f;
+    const float relX = qx - (midX + tx * off);
+    const float relZ = qz - (midZ + tz * off);
+    const float tangentDist = std::abs(relX * tx + relZ * tz);
+    const float halfWidth = 1.6f + 1.0f * hashFloat(lo, hi, layout.seed + 9505u);
+    return tangentDist < halfWidth;
+}
+
+float oasisBoundaryRadius(const DesertFeatureLayout &layout,
+                          int worldX, int worldZ, float elX, float elZ)
+{
+    const float angle = std::atan2(elZ, elX);
+    float shape = 0.80f
+        + 0.14f * std::sin(angle * 2.0f + layout.oasisPhaseA)
+        + 0.11f * std::sin(angle * 3.0f + layout.oasisPhaseB)
+        + 0.08f * std::sin(angle * 5.0f + layout.oasisPhaseC)
+        + 0.10f * (Noise::smooth(static_cast<float>(worldX) * 0.018f,
+                                 static_cast<float>(worldZ) * 0.018f,
+                                 static_cast<int>(layout.seed + 9330u)) - 0.5f)
+        + 0.06f * (Noise::smooth(static_cast<float>(worldX) * 0.045f,
+                                 static_cast<float>(worldZ) * 0.045f,
+                                 static_cast<int>(layout.seed + 9331u)) - 0.5f);
+    shape = std::clamp(shape, 0.55f, 1.08f);
     return layout.outerRadius * shape;
 }
 
@@ -818,159 +906,93 @@ void evalOasisColumn(const DesertFeatureLayout &layout, int worldX, int worldZ,
 {
     const float dx = static_cast<float>(worldX) - layout.centerX;
     const float dz = static_cast<float>(worldZ) - layout.centerZ;
-    const float r = std::sqrt(dx * dx + dz * dz);
-    if (r >= layout.outerRadius)
+
+    // Transform into a rotated, elongated, S-curved local frame so the oasis
+    // spreads wide and organically instead of forming a circular basin.
+    const float lx = dx * layout.oasisCosO + dz * layout.oasisSinO;
+    const float lz = -dx * layout.oasisSinO + dz * layout.oasisCosO;
+    const float uNorm = lx / std::max(1.0f, layout.outerRadius * layout.oasisStretchX);
+    const float bend = layout.outerRadius * layout.oasisBendAmp *
+                       std::sin(uNorm * layout.oasisBendFreq + layout.oasisBendPhase);
+    const float elX = lx / std::max(0.25f, layout.oasisStretchX);
+    const float elZ = (lz - bend) / std::max(0.25f, layout.oasisStretchZ);
+    const float r = std::sqrt(elX * elX + elZ * elZ);
+    if (r >= layout.outerRadius * 1.08f)
         return;
 
-    // Irregular, lobed footprint so the oasis never reads as a perfect circle.
-    const float boundaryR = oasisBoundaryRadius(layout, worldX, worldZ, dx, dz);
+    // Irregular, lobed footprint around the curved elongated ellipse.
+    const float boundaryR = oasisBoundaryRadius(layout, worldX, worldZ, elX, elZ);
     if (r >= boundaryR)
         return;
 
     const float rn = r / std::max(1.0f, boundaryR);
-    const float mask = 1.0f - smoothstep01((rn - 0.76f) / 0.24f);
+    const float mask = 1.0f - smoothstep01((rn - 0.68f) / 0.32f);
     if (mask <= 0.0f)
         return;
 
-    const float edgeTransition = std::clamp((rn - 0.78f) / 0.22f, 0.0f, 1.0f);
+    const float edgeTransition = std::clamp((rn - 0.70f) / 0.30f, 0.0f, 1.0f);
+    const unsigned char variant = static_cast<unsigned char>(layout.oasisPaletteStyle & 1);
 
-    // Pamukkale-style terraced oasis: a wide bottom lake at the downhill end
-    // stepping up through N-1 curved terrace tiers, each holding its own pool
-    // behind a solid sandstone/terracotta rim.
-    const float invR = 1.0f / std::max(1.0f, boundaryR);
-    const float along = (dx * layout.oasisUphillCos + dz * layout.oasisUphillSin) * invR;
-    const float perp = (-dx * layout.oasisUphillSin + dz * layout.oasisUphillCos) * invR;
+    // Domain-warped local coordinates for organic curved Voronoi pool rims.
+    const float warpX =
+        (Noise::smooth(static_cast<float>(worldX) * 0.032f,
+                       static_cast<float>(worldZ) * 0.032f,
+                       static_cast<int>(layout.seed + 9341u)) - 0.5f) * 9.0f +
+        (Noise::smooth(static_cast<float>(worldX) * 0.078f,
+                       static_cast<float>(worldZ) * 0.078f,
+                       static_cast<int>(layout.seed + 9342u)) - 0.5f) * 3.5f;
+    const float warpZ =
+        (Noise::smooth(static_cast<float>(worldX) * 0.032f,
+                       static_cast<float>(worldZ) * 0.032f,
+                       static_cast<int>(layout.seed + 9343u)) - 0.5f) * 9.0f +
+        (Noise::smooth(static_cast<float>(worldX) * 0.078f,
+                       static_cast<float>(worldZ) * 0.078f,
+                       static_cast<int>(layout.seed + 9344u)) - 0.5f) * 3.5f;
+    const float qx = dx + warpX;
+    const float qz = dz + warpZ;
 
-    const float warpCoarse = Noise::smooth(
-        static_cast<float>(worldX) * 0.028f,
-        static_cast<float>(worldZ) * 0.028f,
-        static_cast<int>(layout.seed + 9341u));
-    const float warpFine = Noise::smooth(
-        static_cast<float>(worldX) * 0.068f,
-        static_cast<float>(worldZ) * 0.068f,
-        static_cast<int>(layout.seed + 9342u));
-    const float warp = (warpCoarse - 0.5f) * 0.11f + (warpFine - 0.5f) * 0.045f;
-
-    // Crescent / multi-sided terrace progress u in [0, 1] depending on oasisStyle:
-    // 0 = OneSide (hillside), 1 = Amphitheater (3-sided U-shape),
-    // 2 = RadialBowl (all sides step down to center lake), 3 = TwoSidedValley.
-    float u = 0.0f;
-    if (layout.oasisStyle == 1)
+    // Nearest (i1) and second-nearest (i2) Voronoi pool cells.
+    int i1 = 0;
+    int i2 = 0;
+    float d1Sq = std::numeric_limits<float>::max();
+    float d2Sq = std::numeric_limits<float>::max();
+    const int poolCount = std::max(1, layout.oasisPoolCount);
+    for (int i = 0; i < poolCount; ++i)
     {
-        u = std::clamp(
-            (along + 0.36f) / 1.14f + 0.42f * perp * perp + warp,
-            0.0f, 1.0f);
-    }
-    else if (layout.oasisStyle == 2)
-    {
-        u = std::clamp((rn - 0.08f) / 0.86f + warp, 0.0f, 1.0f);
-    }
-    else if (layout.oasisStyle == 3)
-    {
-        u = std::clamp(
-            std::abs(perp) * 1.05f + 0.14f * along + warp,
-            0.0f, 1.0f);
-    }
-    else
-    {
-        u = std::clamp(
-            (along + 0.56f) / 1.32f + 0.15f * perp * perp + warp,
-            0.0f, 1.0f);
-    }
-
-    const int numTiers = std::max(3, layout.oasisTierCount);
-    constexpr float kTier0End = 0.30f;
-    constexpr float kTierTopEnd = 0.94f;
-
-    int tierIdx = 0;
-    float frac = 0.0f;
-    if (u < kTier0End)
-    {
-        tierIdx = 0;
-        frac = u / kTier0End;
-    }
-    else
-    {
-        const float t = std::clamp(
-            (u - kTier0End) / (kTierTopEnd - kTier0End), 0.0f, 0.9999f);
-        const float tierFloat = t * static_cast<float>(numTiers - 1);
-        tierIdx = 1 + static_cast<int>(std::floor(tierFloat));
-        tierIdx = std::clamp(tierIdx, 1, numTiers - 1);
-        frac = tierFloat - std::floor(tierFloat);
-    }
-
-    const int baseTierShelfY = std::clamp(
-        layout.oasisTierY[std::clamp(tierIdx, 0, 7)],
-        8, Setting::worldHeight - 8);
-
-    // Determine whether this column is inside a water pool on its tier.
-    // Upper tiers divide laterally into organic pool lobes, and each lobe
-    // gets a small randomized height offset (-2..+2 blocks) so neighboring
-    // pools/sections sit slightly higher or lower than each other.
-    bool inPool = false;
-    int poolDepth = 0;
-    float shore = 0.0f;
-    int tierShelfY = baseTierShelfY;
-
-    if (tierIdx >= 1)
-    {
-        const float lobeFreq = 2.6f + 0.5f * static_cast<float>(tierIdx % 2);
-        const float lobePhase = layout.oasisPhaseA +
-                                static_cast<float>(tierIdx) * 1.47f;
-        const float lobeCoord = perp * lobeFreq + lobePhase / 3.14159265f;
-        const int lobeIdx = static_cast<int>(std::floor(lobeCoord + 0.5f));
-        const int lobeOffset = static_cast<int>(std::lround(
-            (hashFloat(lobeIdx, tierIdx, layout.seed + 9361u) - 0.5f) * 4.0f));
-        tierShelfY = std::clamp(baseTierShelfY + lobeOffset,
-                                8, Setting::worldHeight - 8);
-
-        if (rn < 0.78f && u < 0.92f)
+        const OasisPoolCell &p = layout.oasisPools[i];
+        const float px = qx - p.x;
+        const float pz = qz - p.z;
+        const float dSq = px * px + pz * pz;
+        if (dSq < d1Sq)
         {
-            const float frontClear = (frac - 0.22f) / 0.14f;
-            const float backClear = (0.86f - frac) / 0.14f;
-            const float outerClear = (0.76f - rn) / 0.16f;
-
-            const float lateralWave =
-                std::cos(perp * 3.14159265f * lobeFreq + lobePhase) * 0.5f + 0.5f;
-            const float lateralNoise = Noise::smooth(
-                static_cast<float>(worldX) * 0.055f,
-                static_cast<float>(worldZ) * 0.055f,
-                static_cast<int>(layout.seed + 9350u + tierIdx * 13u));
-            const float lobeVal = lateralWave * 0.65f + lateralNoise * 0.35f;
-            const float lobeClear = (lobeVal - 0.24f) / 0.22f;
-
-            const float minClear = std::min(
-                std::min(frontClear, backClear),
-                std::min(outerClear, lobeClear));
-            if (minClear > 0.0f)
-            {
-                inPool = true;
-                const float centerT = smoothstep01(std::min(1.0f, minClear));
-                poolDepth = 1 + static_cast<int>(std::lround(2.0f * centerT));
-            }
-            else if (minClear > -0.40f)
-            {
-                shore = 1.0f - smoothstep01(-minClear / 0.40f);
-            }
+            d2Sq = d1Sq;
+            i2 = i1;
+            d1Sq = dSq;
+            i1 = i;
+        }
+        else if (dSq < d2Sq)
+        {
+            d2Sq = dSq;
+            i2 = i;
         }
     }
-    else if (rn < 0.78f && u < 0.92f)
-    {
-        // Wide bottommost lake spanning the lower basin.
-        const float rimDistR = (0.76f - rn) / 0.18f;
-        const float rimDistF = (0.88f - frac) / 0.16f;
-        const float edgeClear = std::min(rimDistR, rimDistF);
-        if (edgeClear > 0.0f)
-        {
-            inPool = true;
-            const float centerT = smoothstep01(std::min(1.0f, edgeClear));
-            poolDepth = 1 + static_cast<int>(std::lround(3.0f * centerT));
-        }
-        else if (edgeClear > -0.45f)
-        {
-            shore = 1.0f - smoothstep01(-edgeClear / 0.45f);
-        }
-    }
+
+    const OasisPoolCell &p1 = layout.oasisPools[i1];
+    const OasisPoolCell &p2 = layout.oasisPools[i2];
+    const float d1 = std::sqrt(d1Sq);
+    const float d2 = std::sqrt(d2Sq);
+    const float edgeDist = d2 - d1;
+
+    const float rimNoise = Noise::smooth(
+        static_cast<float>(worldX) * 0.09f,
+        static_cast<float>(worldZ) * 0.09f,
+        static_cast<int>(layout.seed + 9357u));
+    const float rimW = 2.1f + rimNoise * 1.1f;
+
+    const float patchNoise = Noise::smooth(
+        static_cast<float>(worldX) * 0.06f,
+        static_cast<float>(worldZ) * 0.06f,
+        static_cast<int>(layout.seed + 9321u));
 
     out.type = DesertSubBiome::Oasis;
     out.mask = mask;
@@ -978,60 +1000,196 @@ void evalOasisColumn(const DesertFeatureLayout &layout, int worldX, int worldZ,
     out.carveFactor = 0.0f;
     out.transition = edgeTransition;
     out.formation = 1.0f;
+    out.materialVariant = variant;
     out.bridgeSpanCount = 0;
 
-    if (inPool)
+    // Outer dry terraced shelf & smooth height + material blend into surrounding biomes.
+    if (rn >= 0.70f)
     {
-        out.waterTop = tierShelfY - 1;
-        out.groundTop = std::max(8, out.waterTop - poolDepth);
-        const float bedRoll = hashFloat(worldX, worldZ, layout.seed + 9311u);
-        out.surfaceBlock = (bedRoll < 0.72f) ? BlockType::Sand : BlockType::RedSand;
-        out.middleBlock = out.surfaceBlock;
+        const float closeBlend = smoothstep01(
+            std::clamp((rn - 0.70f) / 0.30f, 0.0f, 1.0f));
+        const float baseY = static_cast<float>(p1.waterY + 2);
+        const float targetH = lerpF(baseY, static_cast<float>(rawTop), closeBlend);
+        const int targetGround = std::clamp(
+            static_cast<int>(std::lround(targetH)), 8, Setting::worldHeight - 8);
+        out.groundTop = targetGround;
+        out.waterTop = -1;
+
+        if (variant == 1)
+        {
+            // Reference oasis.jpeg: bright gypsum shelf with grass patches & warm terracotta accents.
+            if (patchNoise > 0.56f && closeBlend < 0.72f)
+            {
+                out.surfaceBlock = BlockType::Grass;
+                out.middleBlock = BlockType::MossyStone;
+            }
+            else if (patchNoise < 0.22f)
+            {
+                out.surfaceBlock = BlockType::Terracotta;
+                out.middleBlock = BlockType::Laterite;
+            }
+            else if (patchNoise < 0.38f)
+            {
+                out.surfaceBlock = BlockType::Sandstone;
+                out.middleBlock = BlockType::Travertine;
+            }
+            else
+            {
+                out.surfaceBlock = BlockType::Gypsum;
+                out.middleBlock = BlockType::Travertine;
+            }
+        }
+        else
+        {
+            // Reference oasis1.jpeg: pale travertine shelves with lush grass & mossy ledges.
+            if (patchNoise > 0.38f)
+            {
+                out.surfaceBlock = BlockType::Grass;
+                out.middleBlock = BlockType::MossyStone;
+            }
+            else if (patchNoise > 0.20f)
+            {
+                out.surfaceBlock = BlockType::Travertine;
+                out.middleBlock = BlockType::Gypsum;
+            }
+            else
+            {
+                out.surfaceBlock = BlockType::Gypsum;
+                out.middleBlock = BlockType::Travertine;
+            }
+        }
+
+        // Dither outer shelf seamlessly into neighboring biome surface & sub-surface blocks.
+        if (edgeTransition > 0.0f)
+        {
+            applyNeighborMaterialBlend(worldX, worldZ, terrain, pDepth,
+                                       edgeTransition, 9311u,
+                                       out.surfaceBlock, out.middleBlock);
+        }
         return;
     }
 
-    // Solid terrace shelf / rim blending smoothly into rawTop at the outer edge.
-    const float closeBlend = smoothstep01(
-        std::clamp((rn - 0.78f) / 0.22f, 0.0f, 1.0f));
-    const float targetH = lerpF(
-        static_cast<float>(tierShelfY),
-        static_cast<float>(rawTop),
-        closeBlend);
-    int targetGround = static_cast<int>(std::lround(targetH));
-    targetGround = std::max(8, std::min(targetGround,
-        Setting::worldHeight - 8));
-
-    const bool isRiserOrRim = (closeBlend < 0.45f) &&
-        ((tierIdx >= 1 && (frac < 0.24f || frac > 0.89f)) ||
-         (tierIdx == 0 && frac > 0.86f));
-
-    out.groundTop = targetGround;
-    out.waterTop = -1;
-
-    const float edgeSand = smoothstep01((r - layout.outerRadius * 0.82f) /
-                                        (layout.outerRadius * 0.18f));
-    const float patchNoise = 0.5f + 0.5f * Noise::smooth(
-        worldX * 0.06f, worldZ * 0.06f, static_cast<int>(layout.seed + 9321u));
-    const bool beach = shore > 0.24f || edgeSand > 0.35f;
-    const bool grass = !beach && patchNoise > 0.26f;
-    if (isRiserOrRim)
+    // Occasional elevated dry green travertine island perched between waterfalls (oasis1.jpeg).
+    if (p1.isIsland)
     {
-        // Bibir terrace oasis: travertin (mata air) dengan sisipan marmer.
-        out.surfaceBlock = (patchNoise < 0.5f) ? BlockType::Travertine
-                                               : BlockType::OasisMarble;
-        out.middleBlock = (patchNoise < 0.5f) ? BlockType::OasisMarble
-                                              : BlockType::Travertine;
+        const bool isEdge = (edgeDist < rimW + 1.2f);
+        const int islandTop = std::clamp(
+            p1.waterY + (isEdge ? 1 : 3), 8, Setting::worldHeight - 8);
+        out.groundTop = islandTop;
+        out.waterTop = -1;
+        if (isEdge)
+        {
+            out.surfaceBlock = (variant == 1) ? BlockType::Terracotta : BlockType::Gypsum;
+            out.middleBlock = (variant == 1) ? BlockType::Sandstone : BlockType::Travertine;
+        }
+        else
+        {
+            out.surfaceBlock = (patchNoise > 0.28f) ? BlockType::Grass : BlockType::Travertine;
+            out.middleBlock = (patchNoise > 0.28f) ? BlockType::MossyStone : BlockType::Gypsum;
+        }
+        return;
+    }
+
+    // Curved retaining rim / dam wall between adjacent Voronoi pools.
+    if (edgeDist < rimW)
+    {
+        const bool spillway = (poolCount > 1) && inOasisSpillwayNotch(layout, i1, i2, qx, qz);
+        if (spillway)
+        {
+            if (p1.waterY > p2.waterY)
+            {
+                // Upper lip notch: water pours right over this carved edge.
+                out.waterTop = std::clamp(p1.waterY, 8, Setting::worldHeight - 8);
+                out.groundTop = std::max(8, out.waterTop - 1);
+            }
+            else
+            {
+                // Lower apron directly beneath the upper notch: vertical waterfall sheet!
+                out.waterTop = std::clamp(p2.waterY, 8, Setting::worldHeight - 8);
+                out.groundTop = std::max(8, p1.waterY - 1);
+            }
+            out.surfaceBlock = (variant == 1) ? BlockType::Terracotta : BlockType::OasisMarble;
+            out.middleBlock = (variant == 1) ? BlockType::Sandstone : BlockType::Travertine;
+            return;
+        }
+
+        // Solid curved rim rising above the water surface.
+        const int rimY = std::clamp(p1.waterY + 1, 8, Setting::worldHeight - 8);
+        out.groundTop = rimY;
+        out.waterTop = -1;
+
+        const bool grassyRim =
+            (variant == 0 && edgeDist > rimW * 0.45f && patchNoise > 0.58f) ||
+            (variant == 1 && edgeDist > rimW * 0.58f && patchNoise > 0.70f);
+        if (grassyRim)
+        {
+            out.surfaceBlock = BlockType::Grass;
+            out.middleBlock = BlockType::MossyStone;
+        }
+        else if (variant == 1)
+        {
+            // Crisp crimson/terracotta curved dam rim (oasis.jpeg).
+            const bool coreRim = (edgeDist < rimW * 0.72f);
+            out.surfaceBlock = coreRim ? BlockType::Terracotta : BlockType::Laterite;
+            out.middleBlock = coreRim ? BlockType::Laterite : BlockType::Sandstone;
+        }
+        else
+        {
+            // Crisp pale white/cream travertine rim (oasis1.jpeg).
+            const bool coreRim = (edgeDist < rimW * 0.65f);
+            out.surfaceBlock = coreRim ? BlockType::Gypsum : BlockType::Travertine;
+            out.middleBlock = BlockType::Travertine;
+        }
+        return;
+    }
+
+    // Pool interior: concentric stepped bathymetry rings filled with clear water.
+    const float poolSpan = std::max(4.0f, p1.radius * 0.58f);
+    const float poolT = smoothstep01((edgeDist - rimW) / poolSpan);
+    const int poolDepth = 1 + static_cast<int>(std::floor(poolT * static_cast<float>(p1.depth)));
+
+    out.waterTop = std::clamp(p1.waterY, 8, Setting::worldHeight - 8);
+    out.groundTop = std::max(8, out.waterTop - poolDepth);
+
+    // If right below a higher neighbor's spillway notch, keep a thin falling curtain.
+    if (poolCount > 1 && p2.waterY > p1.waterY && edgeDist < rimW + 1.4f &&
+        inOasisSpillwayNotch(layout, i1, i2, qx, qz))
+    {
+        out.waterTop = std::clamp(p2.waterY, 8, Setting::worldHeight - 8);
+    }
+
+    if (variant == 1)
+    {
+        // Reference oasis.jpeg: concentric warm stepped pool beds (terracotta → sandstone → siltstone).
+        if (poolDepth <= 1)
+        {
+            out.surfaceBlock = BlockType::Terracotta;
+            out.middleBlock = BlockType::Laterite;
+        }
+        else if (poolDepth == 2)
+        {
+            out.surfaceBlock = BlockType::Sandstone;
+            out.middleBlock = BlockType::Travertine;
+        }
+        else
+        {
+            out.surfaceBlock = BlockType::Siltstone;
+            out.middleBlock = BlockType::Gypsum;
+        }
     }
     else
     {
-        out.surfaceBlock = grass ? BlockType::Grass : BlockType::Sand;
-        out.middleBlock = grass ? BlockType::Dirt : BlockType::Sand;
-    }
-    if (edgeTransition > 0.0f)
-    {
-        applyNeighborMaterialBlend(worldX, worldZ, terrain, pDepth,
-                                   edgeTransition, 9311u,
-                                   out.surfaceBlock, out.middleBlock);
+        // Reference oasis1.jpeg: pale aqua OasisMarble & Travertine stepped pool bed for turquoise water.
+        if (poolDepth <= 2)
+        {
+            out.surfaceBlock = BlockType::OasisMarble;
+            out.middleBlock = BlockType::Gypsum;
+        }
+        else
+        {
+            out.surfaceBlock = BlockType::Travertine;
+            out.middleBlock = BlockType::OasisMarble;
+        }
     }
 }
 
@@ -1286,7 +1444,7 @@ bool footprintOverlapsVolcanic(float centerX, float centerZ, float reach)
                         (6.28318530718f / static_cast<float>(kOuterSamples));
         const int wx = static_cast<int>(std::floor(centerX + std::cos(a) * reach));
         const int wz = static_cast<int>(std::floor(centerZ + std::sin(a) * reach));
-        if (VolcanicMountain::getMask(wx, wz) > 0.0f)
+        if (VolcanicMountain::isActiveAt(wx, wz))
             return true;
     }
     constexpr int kInnerSamples = 8;
@@ -1297,7 +1455,7 @@ bool footprintOverlapsVolcanic(float centerX, float centerZ, float reach)
                         (6.28318530718f / static_cast<float>(kInnerSamples));
         const int wx = static_cast<int>(std::floor(centerX + std::cos(a) * innerRadius));
         const int wz = static_cast<int>(std::floor(centerZ + std::sin(a) * innerRadius));
-        if (VolcanicMountain::getMask(wx, wz) > 0.0f)
+        if (VolcanicMountain::isActiveAt(wx, wz))
             return true;
     }
     return false;
@@ -1463,20 +1621,20 @@ bool findDesertSite(DesertFeatureLayout &layout, int cellX, int cellZ,
         if (layout.type == DesertSubBiome::Oasis)
         {
             const float R = layout.outerRadius;
-            // High desert ground at the foot of a mountain: enough height and
-            // nearby higher terrain, so terraces can rise around the lake.
-            if (rawH < Setting::desertOasisMinSurfaceY ||
+            // Place oases on the edge of a hillside slope ("pinggir lereng"):
+            // higher mountain/cliff ground on one side, lower ground dropping away
+            // on the opposite side, so cascades flow naturally down the slope.
+            const int minAllowedY = std::min(95, Setting::desertOasisMinSurfaceY);
+            if (rawH < minAllowedY ||
                 rawH > Setting::desertOasisMaxSurfaceY)
                 continue;
             if (terrain.peaks > Setting::desertOasisMaxPeaks)
                 continue;
 
-            const float reqWeight = 0.55f;
+            const float reqWeight = 0.50f;
             if (weight < reqWeight)
                 continue;
 
-            // Inner ring defines the highland shelf that the lake and the
-            // terrace base are flattened onto.
             int minH = rawH;
             int maxH = rawH;
             long long sumH = rawH;
@@ -1488,9 +1646,9 @@ bool findDesertSite(DesertFeatureLayout &layout, int cellX, int cellZ,
                 const float a = (static_cast<float>(sI) + 0.5f) *
                     (6.28318530718f / static_cast<float>(kInnerPoints));
                 const int sx = static_cast<int>(std::floor(candX +
-                    std::cos(a) * R * 0.32f));
+                    std::cos(a) * R * 0.36f));
                 const int sz = static_cast<int>(std::floor(candZ +
-                    std::sin(a) * R * 0.32f));
+                    std::sin(a) * R * 0.36f));
                 const TerrainSample st = TerrainSampler::sample(sx, sz);
                 const int h = ContinentTerrain::sampleHeightAt(sx, sz, st);
                 if (h <= 45 || h > Setting::desertOasisMaxSurfaceY)
@@ -1505,14 +1663,14 @@ bool findDesertSite(DesertFeatureLayout &layout, int cellX, int cellZ,
             }
             if (rejected)
                 continue;
-            if (minH < Setting::desertOasisMinSurfaceY)
+            if (minH < minAllowedY - 12)
                 continue;
-            // Terraces will reshape the slope, but the shelf still needs to
-            // stay within a reasonable range.
-            if (maxH - minH > 55)
+            if (maxH - minH > 72)
                 continue;
 
-            // Outer ring: highland next to the mountain foot.
+            // Outer ring: probe both uphill (mountain/cliff side) and downhill
+            // (drop-off side) so the oasis sits right on a hillside edge.
+            int minOuter = rawH;
             int maxOuter = rawH;
             float maxMassif = terrain.mountainMassif;
             constexpr int kOuterPoints = 12;
@@ -1521,32 +1679,32 @@ bool findDesertSite(DesertFeatureLayout &layout, int cellX, int cellZ,
                 const float a = static_cast<float>(sI) *
                     (6.28318530718f / static_cast<float>(kOuterPoints));
                 const int sx = static_cast<int>(std::floor(candX +
-                    std::cos(a) * R * 1.12f));
+                    std::cos(a) * R * 1.15f));
                 const int sz = static_cast<int>(std::floor(candZ +
-                    std::sin(a) * R * 1.12f));
+                    std::sin(a) * R * 1.15f));
                 const TerrainSample st = TerrainSampler::sample(sx, sz);
                 const int h = ContinentTerrain::sampleHeightAt(sx, sz, st);
+                minOuter = std::min(minOuter, h);
                 maxOuter = std::max(maxOuter, h);
                 maxMassif = std::max(maxMassif, st.mountainMassif);
             }
-            if (maxOuter > Setting::desertOasisMaxSurfaceY)
+            if (maxOuter > Setting::desertOasisMaxSurfaceY + 20)
                 continue;
             const int uphill = maxOuter - rawH;
-            const bool mountainNear =
-                (terrain.mountainMassif >= 0.30f ||
-                 maxMassif >= 0.38f || uphill >= 12);
-            if (!mountainNear)
-                continue;
-            if (uphill < 6 && maxMassif < 0.42f)
+            const int downhill = rawH - minOuter;
+            const int totalSlope = maxOuter - minOuter;
+            if (totalSlope < 16 || uphill < 8 || downhill < 5)
                 continue;
 
             const int base = static_cast<int>(std::lround(
                 static_cast<double>(sumH) / static_cast<double>(samples)));
+            // Reward balanced slope-edge ("pinggir lereng") positions where one side
+            // rises sharply and the opposite side drops down nicely.
+            const float balance = static_cast<float>(std::min(uphill, downhill));
             const float score = weight * 2.0f +
-                std::min(uphill, 60) * 0.025f +
-                terrain.mountainMassif * 0.5f +
-                static_cast<float>(rawH) * 0.004f -
-                static_cast<float>(maxH - minH) * 0.015f;
+                std::min(totalSlope, 70) * 0.032f +
+                std::min(balance, 30.0f) * 0.045f +
+                maxMassif * 0.35f;
             if (score > bestScore &&
                 !footprintOverlapsVolcanic(candX, candZ, layout.reach))
             {
@@ -1663,10 +1821,20 @@ void buildOasisShape(DesertFeatureLayout &layout, int cellX, int cellZ,
 
     layout.outerRadius = Setting::desertOasisMinRadius +
         (Setting::desertOasisMaxRadius - Setting::desertOasisMinRadius) * cellRand(9200u);
-    layout.reach = layout.outerRadius;
     layout.oasisPhaseA = cellRand(9220u) * 6.28318530718f;
     layout.oasisPhaseB = cellRand(9221u) * 6.28318530718f;
     layout.oasisPhaseC = cellRand(9222u) * 6.28318530718f;
+
+    // Elongated, sprawling, organic curved footprint with random direction (never round!).
+    const float orientAngle = cellRand(9231u) * 6.28318530718f;
+    layout.oasisCosO = std::cos(orientAngle);
+    layout.oasisSinO = std::sin(orientAngle);
+    layout.oasisStretchX = 1.65f + 0.65f * cellRand(9232u); // 1.65x .. 2.30x long
+    layout.oasisStretchZ = 0.48f + 0.24f * cellRand(9233u); // 0.48x .. 0.72x narrow
+    layout.oasisBendAmp = 0.24f + 0.24f * cellRand(9234u);  // strong organic curve
+    layout.oasisBendFreq = 2.4f + 1.8f * cellRand(9235u);
+    layout.oasisBendPhase = cellRand(9236u) * 6.28318530718f;
+    layout.reach = layout.outerRadius * (layout.oasisStretchX * 1.08f + layout.oasisBendAmp * 0.5f);
 
     layout.oasisTerraceStart = 0.44f + 0.10f * cellRand(9223u);
     layout.oasisTerraceStep = 5.0f + 3.5f * cellRand(9224u);
@@ -1677,9 +1845,41 @@ void buildOasisShape(DesertFeatureLayout &layout, int cellX, int cellZ,
         layout.oasisTerraceStart = 0.56f;
 
     layout.oasisStyle = static_cast<int>(std::floor(cellRand(9226u) * 4.0f)) % 4;
-    layout.lakeCount = 1;
+    // Alternate between white travertine cascade (oasis1.jpeg) and terracotta-rim terrace (oasis.jpeg).
+    layout.oasisPaletteStyle = (cellRand(9228u) < 0.50f) ? 0 : 1;
+
+    // Pack 18..26 organic Voronoi pool centers spread along the wide curved oasis.
+    layout.oasisPoolCount = 18 + static_cast<int>(std::floor(cellRand(9229u) * 9.0f));
+    if (layout.oasisPoolCount > kMaxOasisPools)
+        layout.oasisPoolCount = kMaxOasisPools;
+    constexpr float kGoldenAngle = 2.399963229728653f;
+    const float baseRot = cellRand(9230u) * 6.28318530718f;
+    const float usableR = layout.outerRadius * 0.68f;
+    for (int i = 0; i < layout.oasisPoolCount; ++i)
+    {
+        OasisPoolCell &p = layout.oasisPools[i];
+        const float frac = (static_cast<float>(i) + 0.35f) / static_cast<float>(layout.oasisPoolCount);
+        const float rad = usableR * std::sqrt(frac);
+        const float jitterA = (cellRand(9240u + i * 7u) - 0.5f) * 0.48f;
+        const float ang = baseRot + static_cast<float>(i) * kGoldenAngle + jitterA;
+        const float lx = std::cos(ang) * rad * layout.oasisStretchX;
+        const float uNorm = lx / std::max(1.0f, layout.outerRadius * layout.oasisStretchX);
+        const float bend = layout.outerRadius * layout.oasisBendAmp *
+                           std::sin(uNorm * layout.oasisBendFreq + layout.oasisBendPhase);
+        const float lz = std::sin(ang) * rad * layout.oasisStretchZ + bend;
+        // Rotate local (lx, lz) back to world offset (p.x, p.z).
+        p.x = lx * layout.oasisCosO - lz * layout.oasisSinO;
+        p.z = lx * layout.oasisSinO + lz * layout.oasisCosO;
+        p.radius = layout.outerRadius * (0.16f + 0.09f * cellRand(9241u + i * 7u));
+        p.depth = Setting::desertOasisMinDepth +
+            static_cast<int>(std::floor(cellRand(9242u + i * 7u) *
+                static_cast<float>(Setting::desertOasisMaxDepth - Setting::desertOasisMinDepth + 1)));
+        p.isIsland = (i > 1 && cellRand(9243u + i * 7u) < 0.14f);
+    }
+
+    layout.lakeCount = 2;
     if (cellRand(9201u) < 0.45f)
-        layout.lakeCount = 2;
+        layout.lakeCount = 3;
 
     for (int i = 0; i < layout.lakeCount; ++i)
     {
@@ -1791,16 +1991,16 @@ void finalizeOasisTerraces(DesertFeatureLayout &layout)
     layout.oasisLowY = std::clamp(
         lowAvg,
         Setting::desertOasisMinSurfaceY - 12,
-        Setting::desertOasisMaxSurfaceY - 18);
-    // Keep total terrace rise gentle (14..24 blocks) so stairs aren't overly steep.
-    const int targetSpan = std::clamp(highAvg - layout.oasisLowY, 14, 24);
+        Setting::desertOasisMaxSurfaceY - 22);
+    // Dramatic cascading rise (18..34 blocks) so waterfalls read clearly between tiers.
+    const int targetSpan = std::clamp(highAvg - layout.oasisLowY, 18, 34);
     layout.oasisHighY = std::min(
         layout.oasisLowY + targetSpan,
-        Setting::desertOasisMaxSurfaceY + 12);
-    const int span = std::max(12, layout.oasisHighY - layout.oasisLowY);
+        Setting::desertOasisMaxSurfaceY + 14);
+    const int span = std::max(16, layout.oasisHighY - layout.oasisLowY);
     layout.oasisTierCount = std::clamp(
-        static_cast<int>(std::lround(static_cast<float>(span) / 3.6f)),
-        5, 6);
+        static_cast<int>(std::lround(static_cast<float>(span) / 4.2f)),
+        5, 7);
 
     // Build randomized non-uniform terrace step heights from oasisLowY to oasisHighY.
     float stepWeights[8]{};
@@ -1822,6 +2022,46 @@ void finalizeOasisTerraces(DesertFeatureLayout &layout)
     }
     for (int i = layout.oasisTierCount; i < 8; ++i)
         layout.oasisTierY[i] = layout.oasisHighY;
+
+    // Assign each Voronoi pool a stepped water elevation along the uphill slope.
+    const float invR = 1.0f / std::max(1.0f, layout.outerRadius);
+    int lowestIdx = 0;
+    int lowestY = std::numeric_limits<int>::max();
+    for (int i = 0; i < layout.oasisPoolCount; ++i)
+    {
+        OasisPoolCell &p = layout.oasisPools[i];
+        const float along = (p.x * layout.oasisUphillCos + p.z * layout.oasisUphillSin) * invR;
+        const float perp = (-p.x * layout.oasisUphillSin + p.z * layout.oasisUphillCos) * invR;
+        const float rn = std::sqrt(p.x * p.x + p.z * p.z) * invR;
+
+        float u = 0.0f;
+        if (layout.oasisStyle == 1)
+            u = std::clamp((along + 0.42f) / 1.08f + 0.35f * perp * perp, 0.0f, 1.0f);
+        else if (layout.oasisStyle == 2)
+            u = std::clamp((rn - 0.10f) / 0.65f, 0.0f, 1.0f);
+        else if (layout.oasisStyle == 3)
+            u = std::clamp(std::abs(perp) * 1.15f + 0.22f * along, 0.0f, 1.0f);
+        else
+            u = std::clamp((along + 0.60f) / 1.24f + 0.12f * perp * perp, 0.0f, 1.0f);
+
+        const int tIdx = std::clamp(
+            static_cast<int>(std::floor(u * static_cast<float>(layout.oasisTierCount))),
+            0, layout.oasisTierCount - 1);
+        const int jitter = static_cast<int>(std::lround(
+            (hashFloat(i * 13 + layout.cellX, layout.cellZ - i * 5, layout.seed + 9379u) - 0.5f) * 2.0f));
+        p.waterY = std::clamp(layout.oasisTierY[tIdx] + jitter, 10, Setting::worldHeight - 10);
+        if (p.waterY < lowestY)
+        {
+            lowestY = p.waterY;
+            lowestIdx = i;
+        }
+    }
+    // Always keep the lowest pool as a deep open basin (never a dry island).
+    if (layout.oasisPoolCount > 0)
+    {
+        layout.oasisPools[lowestIdx].isIsland = false;
+        layout.oasisPools[lowestIdx].depth = std::max(layout.oasisPools[lowestIdx].depth, 4);
+    }
 }
 
 void buildMesaShape(DesertFeatureLayout &layout, int cellX, int cellZ,
@@ -1916,19 +2156,33 @@ const DesertFeatureLayout &getLayout(int cellX, int cellZ, uint32_t seedBase)
         bool valid = false;
         DesertFeatureLayout layout{};
     };
-    constexpr int kCacheSize = 32;
-    static thread_local Entry cache[kCacheSize];
-    static thread_local int nextSlot = 0;
+    constexpr int kSets = 32;
+    constexpr int kWays = 4;
+    static thread_local Entry cache[kSets][kWays];
+    static thread_local unsigned char nextWay[kSets];
 
-    for (int i = 0; i < kCacheSize; ++i)
+    const uint32_t h = hashCoords(cellX, cellZ, seedBase) ^
+                       (seedBase * 0x9e3779b1u);
+    const int setIdx = static_cast<int>(h & (kSets - 1));
+    Entry *set = cache[setIdx];
+    for (int w = 0; w < kWays; ++w)
     {
-        const Entry &e = cache[i];
-        if (e.valid && e.cellX == cellX && e.cellZ == cellZ && e.seed == seedBase)
+        Entry &e = set[w];
+        if (e.valid && e.cellX == cellX && e.cellZ == cellZ &&
+            e.seed == seedBase)
             return e.layout;
     }
 
-    Entry &slot = cache[nextSlot];
-    nextSlot = (nextSlot + 1) % kCacheSize;
+    int way = nextWay[setIdx]++ & (kWays - 1);
+    for (int w = 0; w < kWays; ++w)
+    {
+        if (!set[w].valid)
+        {
+            way = w;
+            break;
+        }
+    }
+    Entry &slot = set[way];
     slot.cellX = cellX;
     slot.cellZ = cellZ;
     slot.seed = seedBase;
@@ -2017,7 +2271,9 @@ const char *DesertTerrain::subBiomeName(DesertSubBiome type)
     }
 }
 
-DesertTerrainColumnSample DesertTerrain::sampleColumn(int worldX, int worldZ)
+DesertTerrainColumnSample DesertTerrain::sampleColumn(int worldX, int worldZ,
+                                                      const TerrainSample *terrainPtr,
+                                                      int rawTopHint)
 {
     const uint32_t seedBase = static_cast<uint32_t>(Setting::seed);
     static thread_local int cachedX = std::numeric_limits<int>::min();
@@ -2034,14 +2290,19 @@ DesertTerrainColumnSample DesertTerrain::sampleColumn(int worldX, int worldZ)
     DesertTerrainColumnSample out{};
 
     // Safety net: the feature footprint must never override a volcanic column.
-    if (VolcanicMountain::getMask(worldX, worldZ) > 0.0f)
+    if (VolcanicMountain::isActiveAt(worldX, worldZ))
     {
         cached = out;
         return cached;
     }
 
-    const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
-    const int rawTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
+    TerrainSample localTerrain{};
+    if (!terrainPtr)
+        localTerrain = TerrainSampler::sample(worldX, worldZ);
+    const TerrainSample &terrain = terrainPtr ? *terrainPtr : localTerrain;
+    const int rawTop = (rawTopHint > 0)
+        ? rawTopHint
+        : ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
     if (rawTop <= 40)
     {
         cached = out;
@@ -2174,7 +2435,30 @@ DesertTerrainColumnSample DesertTerrain::sampleColumn(int worldX, int worldZ)
 
 bool DesertTerrain::isActiveAt(int worldX, int worldZ)
 {
-    return sampleColumn(worldX, worldZ).active();
+    // Broad-phase: only sample the column when a nearby feature layout's
+    // footprint actually reaches it. This keeps lake/stream layout scans from
+    // paying for full desert feature evaluation across the whole macro cell.
+    const uint32_t seedBase = static_cast<uint32_t>(Setting::seed);
+    const float cellSize = Setting::desertFeatureCellSize;
+    const int baseCellX = static_cast<int>(std::floor(static_cast<float>(worldX) / cellSize));
+    const int baseCellZ = static_cast<int>(std::floor(static_cast<float>(worldZ) / cellSize));
+
+    for (int dcz = -1; dcz <= 1; ++dcz)
+    {
+        for (int dcx = -1; dcx <= 1; ++dcx)
+        {
+            const DesertFeatureLayout &layout = getLayout(
+                baseCellX + dcx, baseCellZ + dcz, seedBase);
+            if (!layout.spawned)
+                continue;
+            const float dx = static_cast<float>(worldX) - layout.centerX;
+            const float dz = static_cast<float>(worldZ) - layout.centerZ;
+            const float reachLimit = layout.reach + 4.0f;
+            if (dx * dx + dz * dz <= reachLimit * reachLimit)
+                return sampleColumn(worldX, worldZ).active();
+        }
+    }
+    return false;
 }
 
 int DesertTerrain::applyTerrainHeight(int rawHeight,
@@ -2197,22 +2481,26 @@ BlockType DesertTerrain::sampleGroundBlock(int worldX, int worldZ, int y,
     const uint32_t seed = static_cast<uint32_t>(Setting::seed);
     if (sample.type == DesertSubBiome::Oasis)
     {
-        if (y >= sample.groundTop - 3)
+        if (y >= sample.groundTop - 2)
         {
-            // Waterline oasis: cincin marmer oasis di tepi pantai kolam.
-            if (y == sample.groundTop - 1 &&
-                hashFloat3D(worldX, y, worldZ, seed + 9702u) < 0.30f)
+            if (sample.transition <= 0.15f && sample.materialVariant == 0 &&
+                y == sample.groundTop - 1 &&
+                hashFloat3D(worldX, y, worldZ, seed + 9702u) < 0.35f)
                 return BlockType::OasisMarble;
             return sample.middleBlock;
         }
-        // Dinding terrace oasis: travertin berpori + marmer bergradiasi,
-        // makin dalam makin banded sandstone — gradasi kasar ke bawah.
+        // Fade exposed side-wall rock into plain Stone along the outer transition
+        // skirt so the oasis blends smoothly into neighboring biomes.
+        if (sample.transition > 0.0f)
+        {
+            const float wallBlend = smoothstep01(sample.transition);
+            if (hashFloat3D(worldX, y, worldZ, seed + 9709u) < wallBlend)
+                return BlockType::Stone;
+        }
+        // Layered retaining wall bands matching either oasis1 (white travertine) or oasis (terracotta rim).
         if (sample.formation >= 0.5f)
         {
-            const float oasisRoll = hashFloat3D(worldX, y, worldZ, seed + 9701u);
-            if (oasisRoll < 0.42f) return BlockType::Travertine;
-            if (oasisRoll < 0.74f) return BlockType::OasisMarble;
-            return BlockType::BandedSandstone;
+            return oasisWallBlock(worldX, y, worldZ, sample.materialVariant, seed);
         }
         return BlockType::Stone;
     }
@@ -2278,9 +2566,19 @@ BlockType DesertTerrain::sampleBlockAt(int worldX, int worldZ, int y,
         (void)span;
         return sampleBridgeBlock(worldX, worldZ, y, sample);
     }
-    if (y > sample.groundTop && y <= sample.waterTop)
-        return BlockType::Water;
     if (y > sample.groundTop)
         return BlockType::Air;
     return sampleGroundBlock(worldX, worldZ, y, sample);
+}
+
+LiquidType DesertTerrain::sampleLiquidAt(int worldX, int worldZ, int y,
+                                          const DesertTerrainColumnSample &sample)
+{
+    if (!sample.active())
+        return LiquidType::None;
+    if (const DesertFeatureSpan *span = sample.bridgeSpanAt(y))
+        return LiquidType::None;
+    if (y > sample.groundTop && y <= sample.waterTop)
+        return LiquidType::Water;
+    return LiquidType::None;
 }

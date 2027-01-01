@@ -83,9 +83,9 @@ Biome* BiomeManager::getBiome(const TerrainSample &terrain, const ClimateSample 
         if (canyonRatio > 0.12f)
             return HellTerrain::getBiome(worldX, worldZ);
     }
-    if (continentH > 0 && VolcanicMountain::getMask(worldX, worldZ) > 0.0f)
+    if (continentH > 0 && VolcanicMountain::isActiveAt(worldX, worldZ))
         return &volcanicMountain;
-    if (continentH > 0 && FrostMountain::getMask(worldX, worldZ) > 0.0f)
+    if (continentH > 0 && FrostMountain::isActiveAt(worldX, worldZ))
         return &frostMountain;
     if (continentH > 0)
     {
@@ -102,7 +102,7 @@ Biome* BiomeManager::getBiome(const TerrainSample &terrain, const ClimateSample 
             }
         }
     }
-    if (continentH > 0 && DesertSpike::getMask(worldX, worldZ) > 0.0f)
+    if (continentH > 0 && DesertSpike::isActiveAt(worldX, worldZ))
         return &desertSpike;
     // Sub-biome "Bigger Mountain": lebih besar dari Mountain biasa, jarang
     // muncul (hanya puncak di atas snowline). Gemuk & tinggi, puncaknya salju
@@ -226,7 +226,8 @@ static Biome* pickBiome(const BiomeBlend &blend, int worldX, int worldZ)
         worldZ * Setting::biomeBlendNoiseScale,
         2, 0.5f, 1.0f, Setting::seed + 4444) + 1.0f) * 0.5f;
 
-    const float hash = std::clamp(white * 0.78f + noise * 0.22f, 0.0f, 0.9999f);
+    // Smooth FBM contour clusters with gentle edge grit (avoids harsh TV-static noise).
+    const float hash = std::clamp(white * 0.14f + noise * 0.86f, 0.0f, 0.9999f);
 
     float cumulative = 0.0f;
     for (int i = 0; i < blend.count; ++i)

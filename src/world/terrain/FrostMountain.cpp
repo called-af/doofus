@@ -70,6 +70,8 @@ struct FrostLayout
     float phaseA = 0.0f;
     float phaseB = 0.0f;
     float armPhase = 0.0f;   // angular phase for the star arms
+    float spineAngle = 0.0f; // direction of the multi-summit ridge line
+    float spineCurve = 0.0f; // gentle sideways bow of the ridge line
     float cirqueAngle = 0.0f;
     float cirqueHalfWidth = 0.6f;
     float cirqueInner = 100.0f;
@@ -82,6 +84,7 @@ struct FrostLayout
     FrostSpikeDef spikes[kMaxFrostSpikes];
     int icicleCount = 0;
     FrostIcicleDef icicles[kMaxFrostIcicles];
+    float spikeMaxReach = 0.0f;
 };
 
 inline uint32_t hashFrostCoords(int x, int z, uint32_t seed)
@@ -138,13 +141,54 @@ inline float wrapAngle(float a)
 // mountain rock instead of a hard seam.
 BiomeBlend neighborBlend(int worldX, int worldZ)
 {
+    // Transition-band materials sample this once per Y block; cache the full
+    // terrain/climate blend per column instead of re-running it hundreds of
+    // times for the same (X,Z) inside one voxel or LOD column.
+    static thread_local int cachedX = std::numeric_limits<int>::min();
+    static thread_local int cachedZ = std::numeric_limits<int>::min();
+    static thread_local uint32_t cachedSeed = 0;
+    static thread_local BiomeBlend cached{};
+    const uint32_t seed = static_cast<uint32_t>(Setting::seed);
+    if (worldX == cachedX && worldZ == cachedZ && seed == cachedSeed)
+        return cached;
+
     const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
     const float raw = (terrain.plateau - Setting::plateauThreshold) /
                       (1.0f - Setting::plateauThreshold);
     const float pRaw = std::clamp(raw, 0.0f, 1.0f);
     const float pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
     const ClimateSample climate = ClimateSampler::sample(worldX, worldZ);
-    return BiomeManager::getBlend(terrain, climate, pDepth);
+    cachedX = worldX;
+    cachedZ = worldZ;
+    cachedSeed = seed;
+    cached = BiomeManager::getBlend(terrain, climate, pDepth);
+    return cached;
+}
+
+// Transition-band block-mix roll depends only on the world column, not on Y.
+// Cache it so the FBM mix noise is evaluated once per column instead of once
+// per solid block in the column.
+template <uint32_t Salt>
+float transitionRollCached(int worldX, int worldZ)
+{
+    static thread_local int cachedX = std::numeric_limits<int>::min();
+    static thread_local int cachedZ = std::numeric_limits<int>::min();
+    static thread_local uint32_t cachedSeed = 0;
+    static thread_local float cachedRoll = 0.0f;
+    const uint32_t seed = static_cast<uint32_t>(Setting::seed);
+    if (worldX == cachedX && worldZ == cachedZ && seed == cachedSeed)
+        return cachedRoll;
+
+    const float white = hashFrostFloat(worldX, worldZ, seed + Salt);
+    const float cluster = (FBMNoise::generate(
+        static_cast<float>(worldX) * Setting::biomeBlendNoiseScale,
+        static_cast<float>(worldZ) * Setting::biomeBlendNoiseScale,
+        2, 0.5f, 1.0f, static_cast<int>(seed + Salt + 1u)) + 1.0f) * 0.5f;
+    cachedX = worldX;
+    cachedZ = worldZ;
+    cachedSeed = seed;
+    cachedRoll = std::clamp(white * 0.72f + cluster * 0.28f, 0.0f, 0.9999f);
+    return cachedRoll;
 }
 
 BlockType neighborSurfaceBlock(int worldX, int worldZ, int y, int topY)
@@ -358,16 +402,15 @@ int applyHeightOffset(int rawHeight, float heightOffset)
     return std::clamp(raised, 1, Setting::worldHeight - 4);
 }
 
-// Single-peak cone, shaped by summitExponent:
-//   exponent < 1 → concave (cliff-like near top)
-//   exponent = 1 → linear cone
-//   exponent > 1 → convex — lower slopes gentle, upper quarter steeper
-// summitFlatFraction clips the very tip to a small plateau so there is a
-// walkable summit but it stays narrow (not a wide pancake).
+// Union-of-peaks profile.
+//   u = distance / peak.radius (0 at summit, 1 at foot).
+//   The innermost `flat` fraction of the radius is a small walkable cap; the
+//   rest follows (1-u)^exponent, which gives a long, rounded lower flank and
+//   naturally steeper upper faces like the reference snow massifs.
 float peakUnionOffset(const FrostLayout &layout, float dx, float dz)
 {
     float best = 0.0f;
-    const float flat = Setting::frostMountainSummitFlatFraction;
+    const float flat = std::clamp(Setting::frostMountainSummitFlatFraction, 0.0f, 0.35f);
     const float expo = Setting::frostMountainSummitExponent;
     for (int i = 0; i < layout.peakCount; ++i)
     {
@@ -375,12 +418,19 @@ float peakUnionOffset(const FrostLayout &layout, float dx, float dz)
         const float qx = dx - peak.offsetX;
         const float qz = dz - peak.offsetZ;
         const float dist = std::sqrt(qx * qx + qz * qz);
-        const float t = 1.0f - dist / peak.radius;
-        if (t <= 0.0f)
+        const float u = dist / std::max(0.001f, peak.radius);
+        if (u >= 1.0f)
             continue;
-        const float tf = std::min(t / std::max(0.05f, flat), 1.0f);
-        const float shaped = smoothstep01(tf);
-        const float value = peak.height * std::pow(shaped, expo);
+        float value;
+        if (u <= flat)
+        {
+            value = peak.height;
+        }
+        else
+        {
+            const float s = (1.0f - u) / std::max(0.01f, 1.0f - flat);
+            value = peak.height * std::pow(std::clamp(s, 0.0f, 1.0f), expo);
+        }
         if (value > best)
             best = value;
     }
@@ -414,13 +464,243 @@ float cirqueMaskAt(const FrostLayout &layout, float dist, float ang,
     return smoothstep01(a) * innerBand * outerBand;
 }
 
+// Clustered boulder/outcrop field: coarse cluster cells spawn a compact group
+// of 2-5 rounded rock mounds (one large main boulder plus smaller satellites).
+// Around each boulder, thin radial crack lines are carved through the snow.
+// Deterministic from the world column and layout so generation, mesher and
+// block queries all agree.
+void sampleFrostBoulders(const FrostLayout &layout, int worldX, int worldZ,
+                         float &outHeight, float &outMask, float &outCrack)
+{
+    outHeight = 0.0f;
+    outMask = 0.0f;
+    outCrack = 0.0f;
+
+    const float cellSize = std::max(8.0f,
+        Setting::frostMountainBoulderClusterCellSize);
+    const float invCell = 1.0f / cellSize;
+    const uint32_t bseed = (layout.seed + 7410u) ^
+        (static_cast<uint32_t>(layout.cellX) * 73856093u) ^
+        (static_cast<uint32_t>(layout.cellZ) * 19349663u);
+    const int cgx0 = static_cast<int>(
+        std::floor(static_cast<float>(worldX) * invCell));
+    const int cgz0 = static_cast<int>(
+        std::floor(static_cast<float>(worldZ) * invCell));
+
+    const float spread = Setting::frostMountainBoulderClusterSpread;
+    const float maxRadius = Setting::frostMountainBoulderMaxRadius;
+    const float crackReach = Setting::frostMountainBoulderCrackReach;
+    const float clusterReach = spread + maxRadius * crackReach + 1.0f;
+    const float px = static_cast<float>(worldX) + 0.5f;
+    const float pz = static_cast<float>(worldZ) + 0.5f;
+
+    const int minCount = std::max(1, Setting::frostMountainBoulderClusterMinCount);
+    const int maxCount = std::max(minCount,
+        Setting::frostMountainBoulderClusterMaxCount);
+
+    for (int dz = -1; dz <= 1; ++dz)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const int cgx = cgx0 + dx;
+            const int cgz = cgz0 + dz;
+            const uint32_t ch = hashFrostCoords(cgx, cgz, bseed + 11u);
+            const float clusterChance =
+                static_cast<float>(ch & 0xFFFFu) / 65536.0f;
+            if (clusterChance >= Setting::frostMountainBoulderClusterChance)
+                continue;
+            const float jitterX =
+                0.26f + 0.48f * static_cast<float>((ch >> 16) & 0xFFu) / 256.0f;
+            const float jitterZ =
+                0.26f + 0.48f * static_cast<float>((ch >> 24) & 0xFFu) / 256.0f;
+            const float ccx = (static_cast<float>(cgx) + jitterX) * cellSize;
+            const float ccz = (static_cast<float>(cgz) + jitterZ) * cellSize;
+            if (std::fabs(px - ccx) > clusterReach ||
+                std::fabs(pz - ccz) > clusterReach)
+                continue;
+
+            const uint32_t countHash =
+                hashFrostCoords(cgx, cgz, bseed + 12u);
+            const int count = minCount + static_cast<int>(
+                countHash % static_cast<uint32_t>(maxCount - minCount + 1));
+
+            for (int k = 0; k < count; ++k)
+            {
+                const uint32_t h1 = hashFrostCoords(
+                    cgx * 37 + k * 101 + 1, cgz * 41 - k * 67 - 1,
+                    bseed + 7413u);
+                const uint32_t h2 = hashFrostCoords(
+                    cgx * 53 - k * 71 - 1, cgz * 59 + k * 83 + 1,
+                    bseed + 7414u);
+                const float angle =
+                    static_cast<float>(h1 & 0xFFFFu) * (6.28318530718f / 65536.0f);
+                const float rad01 = static_cast<float>((h1 >> 16) & 0xFFu) / 256.0f;
+                const float h01 = static_cast<float>((h1 >> 24) & 0xFFu) / 256.0f;
+                const float dist01 = static_cast<float>(h2 & 0xFFu) / 256.0f;
+                const float crackBase =
+                    static_cast<float>((h2 >> 8) & 0xFFFFu) *
+                        (6.28318530718f / 65536.0f);
+                const int crackCount = 2 + static_cast<int>((h2 >> 24) & 0x03u);
+
+                float radius;
+                float height;
+                if (k == 0)
+                {
+                    radius = Setting::frostMountainBoulderMinRadius +
+                        (Setting::frostMountainBoulderMaxRadius -
+                         Setting::frostMountainBoulderMinRadius) *
+                            (0.55f + 0.45f * rad01);
+                    height = Setting::frostMountainBoulderMinHeight +
+                        (Setting::frostMountainBoulderMaxHeight -
+                         Setting::frostMountainBoulderMinHeight) *
+                            (0.55f + 0.45f * h01);
+                }
+                else
+                {
+                    radius = Setting::frostMountainBoulderMinRadius +
+                        (Setting::frostMountainBoulderMaxRadius -
+                         Setting::frostMountainBoulderMinRadius) *
+                            rad01 * 0.85f;
+                    height = Setting::frostMountainBoulderMinHeight +
+                        (Setting::frostMountainBoulderMaxHeight -
+                         Setting::frostMountainBoulderMinHeight) *
+                            h01 * 0.85f;
+                }
+                height = std::min(
+                    height, radius * Setting::frostMountainBoulderHeightToRadius);
+
+                float offX = 0.0f;
+                float offZ = 0.0f;
+                if (k > 0)
+                {
+                    const float dist = spread * (0.25f + 0.75f * dist01);
+                    offX = std::cos(angle) * dist;
+                    offZ = std::sin(angle) * dist;
+                }
+                const float bdx = px - (ccx + offX);
+                const float bdz = pz - (ccz + offZ);
+                const float d2 = (bdx * bdx + bdz * bdz) / (radius * radius);
+
+                if (d2 < 1.0f)
+                {
+                    const float prof = smoothstep01(1.0f - std::sqrt(d2));
+                    const float h = height * prof;
+                    if (h > outHeight)
+                        outHeight = h;
+                    if (prof > outMask)
+                        outMask = prof;
+                }
+
+                const float d = std::sqrt(d2);
+                if (d > 0.78f && d < crackReach)
+                {
+                    const float distWorld = d * radius;
+                    const float startDist = radius * 0.78f;
+                    const float endDist = radius * crackReach;
+                    const float lenT = std::clamp(
+                        (distWorld - startDist) /
+                            std::max(0.01f, endDist - startDist),
+                        0.0f, 1.0f);
+                    const float lenFade = 1.0f - smoothstep01(lenT);
+                    const float halfW = Setting::frostMountainBoulderCrackWidth *
+                        (1.0f - 0.35f * lenT);
+                    const float ang = std::atan2(bdz, bdx);
+                    for (int j = 0; j < crackCount; ++j)
+                    {
+                        const float rayAng = crackBase +
+                            static_cast<float>(j) *
+                                (6.28318530718f / static_cast<float>(crackCount)) +
+                            0.35f * std::sin(
+                                (static_cast<float>(j) + 1.0f) * 2.7f +
+                                crackBase * 3.1f);
+                        const float da = wrapAngle(ang - rayAng);
+                        float perp = std::fabs(distWorld * std::sin(da));
+                        perp = std::fabs(perp +
+                            0.35f * std::sin(distWorld * 0.85f +
+                                             crackBase + static_cast<float>(j) * 1.7f));
+                        if (perp >= halfW)
+                            continue;
+                        const float cross = smoothstep01(
+                            1.0f - perp / std::max(0.05f, halfW));
+                        const float crack = cross * lenFade;
+                        if (crack > outCrack)
+                            outCrack = crack;
+                    }
+                }
+            }
+        }
+    }
+
+    // Solid rock dominates any intersecting crack at the same column.
+    if (outMask > 0.05f)
+        outCrack = 0.0f;
+}
+
+BlockType frostBoulderSurfaceBlock(int wx, int wz, int topY, float boulder)
+{
+    const float d = frostDither(wx, topY, wz, 7331u);
+    // Snow dusting on the low rim and a few flecks on the crown.
+    if ((boulder < 0.24f && d > 0.62f) || d > 0.93f)
+        return BlockType::Snow;
+    if (d < 0.42f)
+        return BlockType::Gneiss;
+    if (d < 0.68f)
+        return BlockType::Schist;
+    if (d < 0.86f)
+        return BlockType::Granite;
+    if (d < 0.96f)
+        return BlockType::FrostStone;
+    return BlockType::SummitMarble;
+}
+
+BlockType frostBoulderVeneerBlock(int wx, int wz, int y, float boulder)
+{
+    const float d = frostDither(wx, y, wz, 7335u);
+    if (boulder < 0.18f && d > 0.70f)
+        return BlockType::Snow;
+    if (d < 0.40f)
+        return BlockType::Gneiss;
+    if (d < 0.70f)
+        return BlockType::Schist;
+    if (d < 0.88f)
+        return BlockType::Granite;
+    return BlockType::FrostStone;
+}
+
+BlockType frostCrackSurfaceBlock(int wx, int wz, int topY, float crack)
+{
+    const float d = frostDither(wx, topY, wz, 7341u);
+    // Exposed rock / blue ice seam inside the fractured snow.
+    if (d < 0.38f)
+        return BlockType::Gneiss;
+    if (d < 0.62f)
+        return BlockType::FrostStone;
+    if (d < 0.82f)
+        return BlockType::Ice;
+    if (d < 0.92f)
+        return BlockType::Schist;
+    return BlockType::Snow;
+}
+
+BlockType frostCrackVeneerBlock(int wx, int wz, int y, float crack)
+{
+    const float d = frostDither(wx, y, wz, 7345u);
+    if (d < 0.45f)
+        return BlockType::FrostStone;
+    if (d < 0.80f)
+        return BlockType::Ice;
+    return BlockType::Gneiss;
+}
+
 // Shared column mask + terrain height offset evaluation. applyCarve=false is
 // used to probe the un-carved surface (lake level, spike anchoring reference).
 void computeColumnMetrics(const FrostLayout &layout, int worldX, int worldZ,
                           float &outMask, float &outHeightOffset,
                           bool applyCarve = true,
                           float *outCirque = nullptr, float *outLake = nullptr,
-                          float *outCanyon = nullptr)
+                          float *outCanyon = nullptr,
+                          float *outBoulder = nullptr,
+                          float *outCrack = nullptr)
 {
     if (outCirque)
         *outCirque = 0.0f;
@@ -428,6 +708,10 @@ void computeColumnMetrics(const FrostLayout &layout, int worldX, int worldZ,
         *outLake = 0.0f;
     if (outCanyon)
         *outCanyon = 0.0f;
+    if (outBoulder)
+        *outBoulder = 0.0f;
+    if (outCrack)
+        *outCrack = 0.0f;
 
     const float rawDx = static_cast<float>(worldX) - layout.centerX;
     const float rawDz = static_cast<float>(worldZ) - layout.centerZ;
@@ -449,7 +733,7 @@ void computeColumnMetrics(const FrostLayout &layout, int worldX, int worldZ,
 
     outMask = 0.0f;
     outHeightOffset = 0.0f;
-    if (dist >= effOuter * 1.02f)
+    if (dist >= effOuter)
         return;
 
     // Wide, smooth transition band so the biome edge blends gradually.
@@ -515,7 +799,7 @@ void computeColumnMetrics(const FrostLayout &layout, int worldX, int worldZ,
         1.0f + Setting::frostMountainRidgeStrength * ridge * ridgeTaper;
 
     const float envelope = smoothstep01(
-        (effOuter - dist) / std::max(1.0f, effOuter * 0.30f));
+        (effOuter - dist) / std::max(1.0f, effOuter * 0.34f));
 
     // Rugged micro-relief only where the massif actually rises.
     float rugged = 1.0f;
@@ -539,7 +823,9 @@ void computeColumnMetrics(const FrostLayout &layout, int worldX, int worldZ,
             offset = 0.0f;
     }
 
-    // Cirque bowl carving + flat frozen-lake plane inside its floor.
+    // Cirque bowl carving + flat frozen-lake plane inside its floor. The
+    // cirque carve applies smoothly across the whole bowl (not only inside the
+    // lake threshold), otherwise the rim drops abruptly where the lake starts.
     const float cirque = cirqueMaskAt(layout, dist, ang, worldX, worldZ);
     if (outCirque)
         *outCirque = cirque;
@@ -548,18 +834,62 @@ void computeColumnMetrics(const FrostLayout &layout, int worldX, int worldZ,
     {
         lake = smoothstep01(
             (cirque - Setting::frostMountainLakeStart) /
-            std::max(0.05f, Setting::frostMountainLakeFull -
-                                Setting::frostMountainLakeStart));
-        if (applyCarve)
-        {
-            offset *= 1.0f - Setting::frostMountainCirqueCarve * cirque;
+                std::max(0.05f, Setting::frostMountainLakeFull -
+                                    Setting::frostMountainLakeStart));
+    }
+    if (applyCarve && cirque > 0.0f)
+    {
+        offset *= 1.0f - Setting::frostMountainCirqueCarve * cirque;
+        if (lake > 0.0f)
             offset = offset * (1.0f - lake) + layout.lakeOffset * lake;
-        }
+        if (offset < 0.0f)
+            offset = 0.0f;
     }
     if (outLake)
         *outLake = lake;
 
-    outHeightOffset = offset * envelope * ridgeFactor * rugged;
+    float finalOffset = offset * envelope * ridgeFactor * rugged;
+
+    // Boulders emerge from the snowy mid/upper slopes and around the snow
+    // line, never from the lake / cirque floor. Every gate fades smoothly so
+    // boulders do not get sliced in half along hard altitude or cirque lines.
+    if (applyCarve)
+    {
+        const float gateSpan = 15.0f;
+        const float altitudeGate = smoothstep01(
+            (finalOffset - (Setting::frostMountainBoulderMinOffset - gateSpan)) /
+                gateSpan);
+        const float maskGate = smoothstep01((outMask - 0.22f) / 0.22f);
+        const float lakeGate = 1.0f - smoothstep01((lake - 0.04f) / 0.12f);
+        const float cirqueGate = 1.0f - smoothstep01((cirque - 0.45f) / 0.18f);
+        const float canyonGate = 1.0f - smoothstep01((canyonMask - 0.55f) / 0.20f);
+        const float bGate = altitudeGate * maskGate * lakeGate *
+                            cirqueGate * canyonGate;
+        if (bGate > 0.0f)
+        {
+            float boulderH = 0.0f;
+            float boulderM = 0.0f;
+            float crackM = 0.0f;
+            sampleFrostBoulders(layout, worldX, worldZ, boulderH, boulderM, crackM);
+            if (boulderM > 0.0f)
+            {
+                finalOffset += boulderH * bGate;
+                if (outBoulder)
+                    *outBoulder = boulderM * bGate;
+            }
+            if (crackM > 0.0f)
+            {
+                finalOffset -= Setting::frostMountainBoulderCrackDepth *
+                               crackM * bGate;
+                if (finalOffset < 0.0f)
+                    finalOffset = 0.0f;
+                if (outCrack)
+                    *outCrack = crackM * bGate;
+            }
+        }
+    }
+
+    outHeightOffset = finalOffset;
 }
 
 // Intersect a vertical voxel column with a slanted, tapering ice spike.
@@ -679,40 +1009,63 @@ FrostLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
         return layout;
 
     const float cellSize = Setting::frostMountainCellSize;
+    const float cellMinX = static_cast<float>(cellX) * cellSize;
+    const float cellMinZ = static_cast<float>(cellZ) * cellSize;
     const float baseX = (static_cast<float>(cellX) + 0.5f) * cellSize +
                         Setting::frostMountainCellPhase;
     const float baseZ = (static_cast<float>(cellZ) + 0.5f) * cellSize +
                         Setting::frostMountainCellPhase;
-
-    // Keep frost massifs far away from any spawned volcanic mountain.
-    const float separation = Setting::frostMountainMinVolcanicSeparation -
-        (nearOrigin ? 250.0f : 0.0f);
-    if (VolcanicMountain::hasSpawnedCenterNear(
-            baseX, baseZ, separation))
-        return layout;
 
     auto rawHeightAt = [](int wx, int wz)
     {
         return sampleRawContinentHeight(wx, wz);
     };
 
+    // Search only inside this macro cell. Earlier versions also probed a ring
+    // around the world origin for every near-origin cell, which could place a
+    // layout's centre several cells away from the cell that owns it. Such a
+    // layout was then never found by sampleColumn() because it only checks the
+    // 3x3 cells around the sampled column, so the massif "spawned" in logs but
+    // was invisible in-game.
+    const int grid = nearOrigin ? 4 : 2;
+    const float inset = cellSize * (nearOrigin ? 0.04f : 0.16f);
+    const float span = cellSize - 2.0f * inset;
+    const float gridStep = span / static_cast<float>(2 * grid);
+
     int bestH = 0;
     int bestX = static_cast<int>(std::floor(baseX));
     int bestZ = static_cast<int>(std::floor(baseZ));
+    float bestScore = -1.0e9f;
 
-    // Near-origin cells search a wider patch of the cell so the guaranteed
-    // massif anchors on the closest decent summit instead of drifting to a
-    // far corner of the cell.
-    const int grid = nearOrigin ? 4 : 2;
-    const float gridStep = cellSize * 0.16f;
     for (int gx = -grid; gx <= grid; ++gx)
     {
         for (int gz = -grid; gz <= grid; ++gz)
         {
-            const int wx = static_cast<int>(std::floor(baseX + gx * gridStep));
-            const int wz = static_cast<int>(std::floor(baseZ + gz * gridStep));
+            const int wx = static_cast<int>(std::floor(
+                cellMinX + inset + static_cast<float>(gx + grid) * gridStep));
+            const int wz = static_cast<int>(std::floor(
+                cellMinZ + inset + static_cast<float>(gz + grid) * gridStep));
             const int h = rawHeightAt(wx, wz);
-            if (h > bestH)
+            if (nearOrigin)
+            {
+                if (h <= 60)
+                    continue;
+                const float dist = std::sqrt(static_cast<float>(wx * wx + wz * wz));
+                if (dist < 300.0f)
+                    continue; // never bury the spawn point itself
+                // Prefer a decent summit close to the spawn (~520 blocks)
+                // over the absolute tallest one far away.
+                const float score = static_cast<float>(h) -
+                    300.0f * (std::fabs(dist - 520.0f) / 1000.0f);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestH = h;
+                    bestX = wx;
+                    bestZ = wz;
+                }
+            }
+            else if (h > bestH)
             {
                 bestH = h;
                 bestX = wx;
@@ -721,62 +1074,8 @@ FrostLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
         }
     }
 
-    // Proximity bias for the guaranteed near-origin cells: among the sampled
-    // grid points, prefer a decent summit close to the spawn over the absolute
-    // tallest one far away, so the frost massif is actually visible from spawn.
-    if (nearOrigin)
-    {
-        int pickH = 0;
-        int pickX = bestX;
-        int pickZ = bestZ;
-        float pickScore = -1.0e9f;
-        auto consider = [&](int wx, int wz)
-        {
-            const int h = rawHeightAt(wx, wz);
-            if (h <= 60)
-                return;
-            const float dist = std::sqrt(static_cast<float>(wx * wx + wz * wz));
-            if (dist < 300.0f)
-                return; // never bury the spawn point itself
-            // Target ring ~520 blocks from the origin: close enough to be
-            // visible from spawn, far enough to keep the spawn clear.
-            const float score = static_cast<float>(h) -
-                300.0f * (std::fabs(dist - 520.0f) / 1000.0f);
-            if (score > pickScore)
-            {
-                pickScore = score;
-                pickH = h;
-                pickX = wx;
-                pickZ = wz;
-            }
-        };
-        for (int gx = -grid; gx <= grid; ++gx)
-        {
-            for (int gz = -grid; gz <= grid; ++gz)
-            {
-                consider(static_cast<int>(std::floor(baseX + gx * gridStep)),
-                         static_cast<int>(std::floor(baseZ + gz * gridStep)));
-            }
-        }
-        // Explicit ring probes around the origin so a low-grade summit near the
-        // spawn horizon wins even when the coarse cell grid misses it.
-        for (int r = 0; r < 3; ++r)
-        {
-            const float radius = 420.0f + 100.0f * static_cast<float>(r);
-            for (int a = 0; a < 24; ++a)
-            {
-                const float ang = static_cast<float>(a) * (6.28318530718f / 24.0f);
-                consider(static_cast<int>(std::floor(std::cos(ang) * radius)),
-                         static_cast<int>(std::floor(std::sin(ang) * radius)));
-            }
-        }
-        if (pickH > 0)
-        {
-            bestH = pickH;
-            bestX = pickX;
-            bestZ = pickZ;
-        }
-    }
+    if (nearOrigin && bestScore <= -1.0e8f)
+        return layout;
 
     // Uphill refinement intentionally skipped for the guaranteed cells: it
     // walks toward the tallest summit and would drag the massif away from the
@@ -793,8 +1092,12 @@ FrostLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
             {
                 if (dx == 0 && dz == 0)
                     continue;
-                const int wx = bestX + dx * step;
-                const int wz = bestZ + dz * step;
+                const int maxX = static_cast<int>(std::floor(cellMinX + cellSize - 16.0f));
+                const int maxZ = static_cast<int>(std::floor(cellMinZ + cellSize - 16.0f));
+                const int wx = std::clamp(bestX + dx * step,
+                    static_cast<int>(std::ceil(cellMinX + 16.0f)), maxX);
+                const int wz = std::clamp(bestZ + dz * step,
+                    static_cast<int>(std::ceil(cellMinZ + 16.0f)), maxZ);
                 const int h = rawHeightAt(wx, wz);
                 if (h > localBestH)
                 {
@@ -826,6 +1129,23 @@ FrostLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
                           (nearOrigin && bestH > 60);
     if (!heightOk)
         return layout;
+
+    // Keep frost massifs away from spawned volcanic mountains. Check the
+    // actual chosen anchor (not the cell centre) and use a footprint-safe
+    // separation near spawn so a frost peak still exists when volcanos ring
+    // the origin (e.g. seed 2345), without the two footprints overlapping.
+    const float separation = nearOrigin
+        ? 1000.0f
+        : Setting::frostMountainMinVolcanicSeparation;
+    if (VolcanicMountain::hasSpawnedCenterNear(
+            static_cast<float>(bestX), static_cast<float>(bestZ), separation))
+        return layout;
+
+    // Resolve radius before the placement checks because the surrounding-biome
+    // ring test uses it.
+    layout.outerRadius = Setting::frostMountainMinRadius +
+        (Setting::frostMountainMaxRadius - Setting::frostMountainMinRadius) *
+            cellRand(7102u);
 
     // Reject massifs anchored too close to the continent edge, or where the
     // continent is so rough/thin that the mountain foot would be cut by holes.
@@ -869,6 +1189,38 @@ FrostLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
             if (pt.plateau < minProbe)
                 return layout;
         }
+
+        // Frost massifs should be surrounded by Mountain or Plains, never by
+        // Desert. Check the anchor plus two rings (mid-foot and just outside
+        // the transition band) so the whole massif sits in an allowed setting.
+        auto isDesertAt = [](int wx, int wz)
+        {
+            const TerrainSample terrain = TerrainSampler::sample(wx, wz);
+            const float raw = (terrain.plateau - Setting::plateauThreshold) /
+                              (1.0f - Setting::plateauThreshold);
+            const float pRaw = std::clamp(raw, 0.0f, 1.0f);
+            const float pDepth = pRaw * pRaw * (3.0f - 2.0f * pRaw);
+            const ClimateSample climate = ClimateSampler::sample(wx, wz);
+            const BiomeBlend blend = BiomeManager::getBlend(terrain, climate, pDepth);
+            return BiomeManager::blendFamily(blend) == BiomeFamily::Desert;
+        };
+        if (isDesertAt(bestX, bestZ))
+            return layout;
+        const float ringDists[2] = {
+            layout.outerRadius * 0.65f,
+            layout.outerRadius * 1.15f
+        };
+        for (float ringD : ringDists)
+        {
+            for (int a = 0; a < 8; ++a)
+            {
+                const float ang = static_cast<float>(a) * 0.7853981634f;
+                const int px = bestX + static_cast<int>(std::lround(std::cos(ang) * ringD));
+                const int pz = bestZ + static_cast<int>(std::lround(std::sin(ang) * ringD));
+                if (isDesertAt(px, pz))
+                    return layout;
+            }
+        }
     }
 
     layout.spawned = true;
@@ -877,14 +1229,14 @@ FrostLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
     // Coordinate log so the rare massif is easy to find in-world.
     std::printf("[FROST] massif spawned at %.0f, %.0f (base peak %d)\n",
                 layout.centerX, layout.centerZ, bestH);
-    layout.outerRadius = Setting::frostMountainMinRadius +
-        (Setting::frostMountainMaxRadius - Setting::frostMountainMinRadius) *
-            cellRand(7102u);
     layout.mouthRadius = layout.outerRadius *
         Setting::frostMountainMouthRadiusFactor;
     layout.phaseA = cellRand(7103u) * 6.28318530718f;
     layout.phaseB = cellRand(7104u) * 6.28318530718f;
     layout.armPhase = cellRand(7108u) * 6.28318530718f; // random rotation of star arms
+    layout.spineAngle = cellRand(7109u) * 6.28318530718f;
+    layout.spineCurve = (cellRand(7110u) - 0.5f) * 2.0f *
+                        Setting::frostMountainSpineCurveFactor;
     layout.ridgeCount = std::clamp(Setting::frostMountainRidgeCount, 3, 8);
 
     // Cirque bowl on one random flank.
@@ -895,15 +1247,71 @@ FrostLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
     layout.cirqueOuter = layout.outerRadius * Setting::frostMountainCirqueOuterFrac *
         (0.92f + 0.16f * cellRand(7107u));
 
-    // Single central peak only — no satellites, no shoulders.
-    // The star-arm canyons in computeColumnMetrics give the silhouette shape;
-    // the peak itself is clean, wide-based, and gently tapered.
+    // Broad base dome + main cone + jagged multi-peak spine. The dome keeps
+    // the foot long and soft, the central cone carries the snow summit, and
+    // the stepping shoulders give a craggy alpine / Dragonspine silhouette.
     layout.peakCount = 0;
+    layout.peaks[layout.peakCount++] = {
+        0.0f, 0.0f,
+        layout.outerRadius * Setting::frostMountainBaseDomeRadiusFactor,
+        Setting::frostMountainBaseDomeHeight
+    };
     layout.peaks[layout.peakCount++] = {
         0.0f, 0.0f,
         layout.outerRadius * Setting::frostMountainCentralPeakRadiusFactor,
         Setting::frostMountainCentralPeakHeight
     };
+
+    {
+        const int perSide = std::clamp(Setting::frostMountainSpinePeaksPerSide, 0, 4);
+        const int denom = std::max(1, perSide - 1);
+        const float sdx = std::cos(layout.spineAngle);
+        const float sdz = std::sin(layout.spineAngle);
+        const float pdx = -sdz;
+        const float pdz = sdx;
+        for (int side = -1; side <= 1; side += 2)
+        {
+            for (int k = 1; k <= perSide; ++k)
+            {
+                if (layout.peakCount >= kMaxFrostPeaks)
+                    break;
+                auto spineRand = [&](uint32_t salt)
+                {
+                    return hashFrostFloat(cellX * 23 + side * 11 + k * 31,
+                                          cellZ * 19 - side * 13 - k * 37,
+                                          seedBase + salt);
+                };
+                const float step = (perSide > 1)
+                    ? static_cast<float>(k - 1) / static_cast<float>(denom)
+                    : 0.0f;
+                const float along = layout.outerRadius *
+                    (Setting::frostMountainSpineMinOffsetFactor +
+                     (Setting::frostMountainSpineMaxOffsetFactor -
+                      Setting::frostMountainSpineMinOffsetFactor) *
+                         (static_cast<float>(k) / static_cast<float>(perSide))) *
+                    (0.88f + 0.24f * spineRand(7111u));
+                const float bow = layout.outerRadius * layout.spineCurve *
+                    (along / layout.outerRadius) * (along / layout.outerRadius);
+                const float heightFactor =
+                    (Setting::frostMountainSpineMaxHeightFactor -
+                     (Setting::frostMountainSpineMaxHeightFactor -
+                      Setting::frostMountainSpineMinHeightFactor) * step) *
+                    (0.92f + 0.14f * spineRand(7112u));
+                const float radiusFactor =
+                    (Setting::frostMountainSpineMaxRadiusFactor -
+                     (Setting::frostMountainSpineMaxRadiusFactor -
+                      Setting::frostMountainSpineMinRadiusFactor) * step) *
+                    (0.92f + 0.16f * spineRand(7113u));
+                const float ox = sdx * side * along + pdx * bow;
+                const float oz = sdz * side * along + pdz * bow;
+                layout.peaks[layout.peakCount++] = {
+                    ox, oz,
+                    layout.outerRadius * radiusFactor,
+                    Setting::frostMountainCentralPeakHeight * heightFactor
+                };
+            }
+        }
+    }
 
     // Randomized talus hills around the foot.
     {
@@ -1260,6 +1668,25 @@ FrostLayout buildLayout(int cellX, int cellZ, uint32_t seedBase)
         }
     }
 
+    // Cache how far any spike/icicle can reach from the massif centre so
+    // sampling columns outside the spike field can skip those loops entirely.
+    float maxReach = 0.0f;
+    for (int i = 0; i < layout.spikeCount; ++i)
+    {
+        const FrostSpikeDef &sp = layout.spikes[i];
+        const float dx = sp.baseX - layout.centerX;
+        const float dz = sp.baseZ - layout.centerZ;
+        maxReach = std::max(maxReach, std::sqrt(dx * dx + dz * dz) + sp.boundRadius);
+    }
+    for (int i = 0; i < layout.icicleCount; ++i)
+    {
+        const FrostIcicleDef &ic = layout.icicles[i];
+        const float dx = ic.baseX - layout.centerX;
+        const float dz = ic.baseZ - layout.centerZ;
+        maxReach = std::max(maxReach, std::sqrt(dx * dx + dz * dz) + ic.radius + 1.0f);
+    }
+    layout.spikeMaxReach = maxReach;
+
     return layout;
 }
 
@@ -1273,19 +1700,33 @@ const FrostLayout &getLayout(int cellX, int cellZ, uint32_t seedBase)
         bool valid = false;
         FrostLayout layout{};
     };
-    constexpr int kLayoutCacheSize = 16;
-    static thread_local Entry cache[kLayoutCacheSize];
-    static thread_local int nextSlot = 0;
+    constexpr int kSets = 64;
+    constexpr int kWays = 4;
+    static thread_local Entry cache[kSets][kWays];
+    static thread_local unsigned char nextWay[kSets];
 
-    for (int i = 0; i < kLayoutCacheSize; ++i)
+    const uint32_t h = hashFrostCoords(cellX, cellZ, seedBase) ^
+                       (seedBase * 0x9e3779b1u);
+    const int setIdx = static_cast<int>(h & (kSets - 1));
+    Entry *set = cache[setIdx];
+    for (int w = 0; w < kWays; ++w)
     {
-        const Entry &e = cache[i];
-        if (e.valid && e.cellX == cellX && e.cellZ == cellZ && e.seed == seedBase)
+        Entry &e = set[w];
+        if (e.valid && e.cellX == cellX && e.cellZ == cellZ &&
+            e.seed == seedBase)
             return e.layout;
     }
 
-    Entry &slot = cache[nextSlot];
-    nextSlot = (nextSlot + 1) % kLayoutCacheSize;
+    int way = nextWay[setIdx]++ & (kWays - 1);
+    for (int w = 0; w < kWays; ++w)
+    {
+        if (!set[w].valid)
+        {
+            way = w;
+            break;
+        }
+    }
+    Entry &slot = set[way];
     slot.cellX = cellX;
     slot.cellZ = cellZ;
     slot.seed = seedBase;
@@ -1312,7 +1753,7 @@ FrostColumnSample FrostMountain::sampleColumn(int worldX, int worldZ)
     cached = FrostColumnSample{};
 
     // Volcanic mountains always win where their footprints overlap.
-    if (VolcanicMountain::getMask(worldX, worldZ) > 0.0f)
+    if (VolcanicMountain::isActiveAt(worldX, worldZ))
         return cached;
 
     const float cellSize = Setting::frostMountainCellSize;
@@ -1334,8 +1775,11 @@ FrostColumnSample FrostMountain::sampleColumn(int worldX, int worldZ)
             const float rawDx = static_cast<float>(worldX) - layout.centerX;
             const float rawDz = static_cast<float>(worldZ) - layout.centerZ;
             const float rawDist2 = rawDx * rawDx + rawDz * rawDz;
-            const float searchRadius = layout.outerRadius * 1.35f +
-                Setting::frostMountainWarpStrength + 48.0f;
+            // Exact upper bound: warped radial distance can grow at most by
+            // warpStrength * sqrt(2), and the widest effective outer radius is
+            // 1.08 * outerRadius (shape noise is 0..1).
+            const float searchRadius = layout.outerRadius * 1.08f +
+                Setting::frostMountainWarpStrength * 1.4143f + 1.0f;
             if (rawDist2 > searchRadius * searchRadius)
                 continue;
 
@@ -1344,39 +1788,46 @@ FrostColumnSample FrostMountain::sampleColumn(int worldX, int worldZ)
             float cirque = 0.0f;
             float lake = 0.0f;
             float canyon = 0.0f;
+            float boulder = 0.0f;
+            float crack = 0.0f;
             computeColumnMetrics(layout, worldX, worldZ, mask, heightOffset,
-                                 true, &cirque, &lake, &canyon);
+                                 true, &cirque, &lake, &canyon, &boulder, &crack);
             cached.mask = std::max(cached.mask, mask);
             cached.heightOffset = std::max(cached.heightOffset, heightOffset);
             cached.cirqueMask = std::max(cached.cirqueMask, cirque);
             cached.lakeMask = std::max(cached.lakeMask, lake);
             cached.canyonMask = std::max(cached.canyonMask, canyon);
+            cached.boulderMask = std::max(cached.boulderMask, boulder);
+            cached.crackMask = std::max(cached.crackMask, crack);
 
-            for (int k = 0; k < layout.spikeCount; ++k)
+            if (rawDist2 <= layout.spikeMaxReach * layout.spikeMaxReach)
             {
-                const FrostSpikeDef &spike = layout.spikes[k];
-                const float sx = static_cast<float>(worldX) - spike.baseX;
-                const float sz = static_cast<float>(worldZ) - spike.baseZ;
-                if (sx * sx + sz * sz > spike.boundRadius * spike.boundRadius)
-                    continue;
-                int topY = 0;
-                int bottomY = 0;
-                if (!sampleFrostSpikeColumn(spike, static_cast<float>(worldX),
-                                            static_cast<float>(worldZ), topY, bottomY))
-                    continue;
-                if (rawCount < kMaxFrostSpikes + kMaxFrostIcicles)
-                    rawSpans[rawCount++] = {bottomY, topY, false};
-            }
+                for (int k = 0; k < layout.spikeCount; ++k)
+                {
+                    const FrostSpikeDef &spike = layout.spikes[k];
+                    const float sx = static_cast<float>(worldX) - spike.baseX;
+                    const float sz = static_cast<float>(worldZ) - spike.baseZ;
+                    if (sx * sx + sz * sz > spike.boundRadius * spike.boundRadius)
+                        continue;
+                    int topY = 0;
+                    int bottomY = 0;
+                    if (!sampleFrostSpikeColumn(spike, static_cast<float>(worldX),
+                                                static_cast<float>(worldZ), topY, bottomY))
+                        continue;
+                    if (rawCount < kMaxFrostSpikes + kMaxFrostIcicles)
+                        rawSpans[rawCount++] = {bottomY, topY, false};
+                }
 
-            for (int k = 0; k < layout.icicleCount; ++k)
-            {
-                const FrostIcicleDef &ic = layout.icicles[k];
-                const float sx = static_cast<float>(worldX) - ic.baseX;
-                const float sz = static_cast<float>(worldZ) - ic.baseZ;
-                if (sx * sx + sz * sz > (ic.radius + 1.0f) * (ic.radius + 1.0f))
-                    continue;
-                if (rawCount < kMaxFrostSpikes + kMaxFrostIcicles)
-                    rawSpans[rawCount++] = {ic.bottomY, ic.topY, true};
+                for (int k = 0; k < layout.icicleCount; ++k)
+                {
+                    const FrostIcicleDef &ic = layout.icicles[k];
+                    const float sx = static_cast<float>(worldX) - ic.baseX;
+                    const float sz = static_cast<float>(worldZ) - ic.baseZ;
+                    if (sx * sx + sz * sz > (ic.radius + 1.0f) * (ic.radius + 1.0f))
+                        continue;
+                    if (rawCount < kMaxFrostSpikes + kMaxFrostIcicles)
+                        rawSpans[rawCount++] = {ic.bottomY, ic.topY, true};
+                }
             }
         }
     }
@@ -1416,6 +1867,37 @@ FrostColumnSample FrostMountain::sampleColumn(int worldX, int worldZ)
     return cached;
 }
 
+bool FrostMountain::mayCoverColumn(int worldX, int worldZ)
+{
+    const uint32_t seedBase = static_cast<uint32_t>(Setting::seed);
+    const float cellSize = Setting::frostMountainCellSize;
+    const int baseCellX = static_cast<int>(std::floor(static_cast<float>(worldX) / cellSize));
+    const int baseCellZ = static_cast<int>(std::floor(static_cast<float>(worldZ) / cellSize));
+    const float maxWarp = Setting::frostMountainWarpStrength * 1.4143f;
+
+    for (int dcz = -1; dcz <= 1; ++dcz)
+    {
+        for (int dcx = -1; dcx <= 1; ++dcx)
+        {
+            const FrostLayout &layout = getLayout(baseCellX + dcx, baseCellZ + dcz, seedBase);
+            if (!layout.spawned)
+                continue;
+            const float dx = static_cast<float>(worldX) - layout.centerX;
+            const float dz = static_cast<float>(worldZ) - layout.centerZ;
+            // effOuter <= outerRadius * (0.88 + 0.20) = 1.08 * outerRadius.
+            const float maxR = layout.outerRadius * 1.08f + maxWarp + 1.5f;
+            if (dx * dx + dz * dz <= maxR * maxR)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool FrostMountain::isActiveAt(int worldX, int worldZ)
+{
+    return mayCoverColumn(worldX, worldZ) && getMask(worldX, worldZ) > 0.0f;
+}
+
 float FrostMountain::getMask(int worldX, int worldZ)
 {
     return sampleColumn(worldX, worldZ).mask;
@@ -1431,20 +1913,19 @@ int FrostMountain::applyTerrainHeight(int rawHeight,
 
 BlockType FrostMountain::sampleSurfaceBlock(int worldX, int worldZ, int topY,
                                             float mask, float cirque, float lake,
-                                            float canyon)
+                                            float canyon, float boulder,
+                                            float crack)
 {
+    if (boulder > 0.05f)
+        return frostBoulderSurfaceBlock(worldX, worldZ, topY, boulder);
+    if (crack > 0.10f)
+        return frostCrackSurfaceBlock(worldX, worldZ, topY, crack);
     if (mask <= 0.0f)
         return BlockType::Stone;
     if (mask >= 0.999f)
         return frostSurfaceCoreBlock(worldX, worldZ, topY, cirque, lake, canyon);
 
-    const uint32_t seed = static_cast<uint32_t>(Setting::seed);
-    const float white = hashFrostFloat(worldX, worldZ, seed + 7315u);
-    const float cluster = (FBMNoise::generate(
-        static_cast<float>(worldX) * Setting::biomeBlendNoiseScale,
-        static_cast<float>(worldZ) * Setting::biomeBlendNoiseScale,
-        2, 0.5f, 1.0f, static_cast<int>(seed + 7316u)) + 1.0f) * 0.5f;
-    const float roll = std::clamp(white * 0.72f + cluster * 0.28f, 0.0f, 0.9999f);
+    const float roll = transitionRollCached<7315u>(worldX, worldZ);
     if (roll < mask)
         return frostSurfaceCoreBlock(worldX, worldZ, topY, cirque, lake, canyon);
     return neighborSurfaceBlock(worldX, worldZ, topY, topY);
@@ -1452,20 +1933,19 @@ BlockType FrostMountain::sampleSurfaceBlock(int worldX, int worldZ, int topY,
 
 BlockType FrostMountain::sampleVeneerBlock(int worldX, int worldZ, int y, int topY,
                                            float mask, float cirque, float lake,
-                                           float canyon)
+                                           float canyon, float boulder,
+                                           float crack)
 {
+    if (boulder > 0.05f)
+        return frostBoulderVeneerBlock(worldX, worldZ, y, boulder);
+    if (crack > 0.10f)
+        return frostCrackVeneerBlock(worldX, worldZ, y, crack);
     if (mask <= 0.0f)
         return BlockType::Stone;
     if (mask >= 0.999f)
         return frostVeneerCoreBlock(worldX, worldZ, y, topY, cirque, lake, canyon);
 
-    const uint32_t seed = static_cast<uint32_t>(Setting::seed);
-    const float white = hashFrostFloat(worldX, worldZ, seed + 7317u);
-    const float cluster = (FBMNoise::generate(
-        static_cast<float>(worldX) * Setting::biomeBlendNoiseScale,
-        static_cast<float>(worldZ) * Setting::biomeBlendNoiseScale,
-        2, 0.5f, 1.0f, static_cast<int>(seed + 7318u)) + 1.0f) * 0.5f;
-    const float roll = std::clamp(white * 0.72f + cluster * 0.28f, 0.0f, 0.9999f);
+    const float roll = transitionRollCached<7317u>(worldX, worldZ);
     if (roll < mask)
         return frostVeneerCoreBlock(worldX, worldZ, y, topY, cirque, lake, canyon);
     return neighborMiddleBlock(worldX, worldZ, y, topY);
@@ -1479,13 +1959,7 @@ BlockType FrostMountain::sampleBodyBlock(int worldX, int worldZ, int y, int topY
     if (mask >= 0.999f)
         return frostCoreBlock(worldX, worldZ, y, topY, cirque, canyon);
 
-    const uint32_t seed = static_cast<uint32_t>(Setting::seed);
-    const float white = hashFrostFloat(worldX, worldZ, seed + 7330u);
-    const float cluster = (FBMNoise::generate(
-        static_cast<float>(worldX) * Setting::biomeBlendNoiseScale,
-        static_cast<float>(worldZ) * Setting::biomeBlendNoiseScale,
-        2, 0.5f, 1.0f, static_cast<int>(seed + 7331u)) + 1.0f) * 0.5f;
-    const float roll = std::clamp(white * 0.72f + cluster * 0.28f, 0.0f, 0.9999f);
+    const float roll = transitionRollCached<7330u>(worldX, worldZ);
     if (roll < mask)
         return frostCoreBlock(worldX, worldZ, y, topY, cirque, canyon);
     return neighborBodyBlock(worldX, worldZ, y, topY);
@@ -1536,19 +2010,51 @@ BlockType FrostMountain::sampleSolidBlock(int worldX, int worldZ, int y)
         return sampleSpikeBlock(worldX, worldZ, y, *span);
     if (s.mask > 0.0f)
     {
-        const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
-        const int rawTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
-        if (rawTop > 0)
+        // LOD wall generation queries the same column once per Y block.
+        // Cache raw/frost surface height per column so terrain noise is not
+        // re-sampled hundreds of times for one column.
+        static thread_local int cachedX = std::numeric_limits<int>::min();
+        static thread_local int cachedZ = std::numeric_limits<int>::min();
+        static thread_local uint32_t cachedSeed = 0;
+        static thread_local int cachedRawTop = 0;
+        static thread_local int cachedFrostTop = 0;
+        const uint32_t seed = static_cast<uint32_t>(Setting::seed);
+        if (worldX != cachedX || worldZ != cachedZ || seed != cachedSeed)
         {
-            const int frostTop = applyTerrainHeight(rawTop, s);
+            cachedX = worldX;
+            cachedZ = worldZ;
+            cachedSeed = seed;
+            const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
+            cachedRawTop = ContinentTerrain::sampleHeightAt(worldX, worldZ, terrain);
+            cachedFrostTop = cachedRawTop > 0
+                ? applyTerrainHeight(cachedRawTop, s)
+                : 0;
+        }
+        if (cachedRawTop > 0)
+        {
+            const int frostTop = cachedFrostTop;
             if (y > frostTop)
                 return BlockType::Air;
             if (y == frostTop)
+            {
+                if (s.boulderMask > 0.05f)
+                    return frostBoulderSurfaceBlock(worldX, worldZ, frostTop,
+                                                    s.boulderMask);
+                if (s.crackMask > 0.10f)
+                    return frostCrackSurfaceBlock(worldX, worldZ, frostTop,
+                                                  s.crackMask);
                 return frostSurfaceCoreBlock(worldX, worldZ, frostTop,
                                              s.cirqueMask, s.lakeMask, s.canyonMask);
+            }
             if (y >= frostTop - 3)
+            {
+                if (s.boulderMask > 0.05f)
+                    return frostBoulderVeneerBlock(worldX, worldZ, y, s.boulderMask);
+                if (s.crackMask > 0.10f)
+                    return frostCrackVeneerBlock(worldX, worldZ, y, s.crackMask);
                 return frostVeneerCoreBlock(worldX, worldZ, y, frostTop,
                                              s.cirqueMask, s.lakeMask, s.canyonMask);
+            }
             return frostCoreBlock(worldX, worldZ, y, frostTop, s.cirqueMask, s.canyonMask);
         }
     }

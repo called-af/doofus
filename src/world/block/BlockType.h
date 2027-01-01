@@ -13,11 +13,9 @@ enum class BlockType : uint8_t {
     Obsidian,
     Ash,
     Cinder,
-    Lava,
     RedSand,
     Sandstone,
     Terracotta,
-    Water,
     OakLog,
     BirchLog,
     OakLeaves,
@@ -52,7 +50,12 @@ enum class BlockType : uint8_t {
     // ── Mountain gradient rocks (lereng → puncak) ──────────────────────
     Schist,        // Batu Sekis — hijau-abu berkilau mika, lereng bawah
     Gneiss,        // Gneiss — band terang/gelap dramatis, lereng tengah
-    SummitMarble   // Marmer Puncak — putih-biru es dekat puncak bersalju
+    SummitMarble,  // Marmer Puncak — putih-biru es dekat puncak bersalju
+
+    // ── Oasis palm vegetation ──────────────────────────────────────────
+    PalmLog,       // Batang palem — cokelat hangat beruas
+    PalmLeaves,    // Daun palem — hijau tropis menjuntai
+    Coconut        // Kelapa — buah kelapa cokelat berserat di bawah tajuk
 };
 
 #endif

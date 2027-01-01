@@ -165,8 +165,72 @@ Semua tekstur 16×16 RGBA pixel-art, terdaftar di `BlockType.h`, atlas layer di
 - Greedy meshing (`GreedyMesher`)
 - Face culling — only visible faces are emitted
 - `GL_TEXTURE_2D_ARRAY` — per-face texture layer indexing
-- Vertex format: `(x, y, z, u, v, layer)`
+- Vertex format: `(x, y, z, u, v, layer, light, tintU, tintV, liquid)`
 - Async chunk worker (`ChunkWorker`)
+- Liquid top faces receive a viscosity-scaled Y offset (`LiquidRenderer::surfaceYOffset`) so surfaces look recessed below the block rim
+
+---
+
+## Liquid System
+
+Liquids are **not** `BlockType` values. They live in a separate compact storage
+(`LiquidStorage`) so solid-block queries, meshing, and dynamics never conflict.
+
+### Storage — `src/world/liquid/`
+
+| File | Purpose |
+|------|---------|
+| `LiquidType.h` | `LiquidType` enum (None / Water / Lava) + `LiquidProperties` metadata |
+| `LiquidStorage.h/.cpp` | Per-chunk vertical run storage + source bitfield |
+| `LiquidDynamics.h/.cpp` | Event-driven simulation (gravity → spread → solidification) |
+| `LiquidRenderer.h` | Stateless render helpers (surface Y offset, emissive, transparency) |
+
+### How it works
+
+**Storage** (`LiquidStorage`) encodes each column as a sorted list of contiguous
+vertical runs (`bottomY`…`topY`, type). At most 12 runs per column. A parallel
+bitfield (`sourceMap_`) marks which cells are permanent terrain-placed sources.
+
+**Source vs. flowing**
+- `setLiquidSource()` — called by `TerrainGenerator` and `HellTerrain` for all
+  static world liquid (lakes, lava pools, stomach lava). Source cells are never
+  erased or moved by dynamics.
+- `setLiquid()` — used by `LiquidDynamics` for flowing/dynamic cells; the
+  source bit is preserved on type changes.
+
+**Simulation** (`LiquidDynamics`) runs event-driven with a time-priority queue:
+1. **Source protection** — source cells return immediately without processing.
+2. **Lava × Water** — before moving, lava checks all 6 neighbours; contact with
+   water solidifies the lava cell into Obsidian (was source) or Stone (flowing).
+3. **Gravity** — if the cell below is air/non-solid, fall one block.
+4. **Lateral spread** — only the top cell of a column spreads sideways, onto
+   supported empty neighbours where column height difference ≥ `spreadLevelThreshold`.
+
+Budget: max **192 events per frame**, max **8192 events queued**. Capped `dt`
+accumulation (0.10 s) prevents backlog after pauses.
+
+**Viscosity** is controlled per-type via `LiquidProperties`:
+
+| Property | Water | Lava |
+|----------|-------|------|
+| `flowInterval` | 0.08 s | 0.85 s |
+| `fallInterval` | 0.04 s | 0.18 s |
+| `spreadLevelThreshold` | 2 | 3 |
+| `viscosity` | 0.12 | 0.94 |
+
+**Rendering** — liquid faces are emitted by `GreedyMesher`. The top face of
+every liquid cell is pulled down by `LiquidRenderer::surfaceYOffset()`:
+water 0.09 blocks, lava 0.18 blocks. Shader properties (texture layer, emissive,
+wave, fog tint) are uploaded once at init as uniform arrays indexed by `LiquidType`.
+
+### Adding a new liquid type
+
+1. Add an enum value to `LiquidType` (max 8).
+2. Add a `LiquidProperties` case in `LiquidType.h`.
+3. Add a `LiquidRenderer` case if the render behaviour differs.
+4. No changes needed in `LiquidDynamics` or `LiquidStorage`.
+
+---
 
 ### Biomes
 

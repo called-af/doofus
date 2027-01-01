@@ -116,7 +116,7 @@ void World::cacheUniformLocations(GLuint shaderID)
 //  update — called every frame from the main thread
 
 void World::update(glm::vec3 cameraPos, glm::vec3 cameraFront,
-                   const Frustum &frustum, bool isLoading)
+                   const Frustum &frustum, bool isLoading, float dt)
 {
     ++worldUpdateFrame;
     // Player's chunk coordinates (or (0,0) during the loading screen)
@@ -302,9 +302,11 @@ void World::update(glm::vec3 cameraPos, glm::vec3 cameraFront,
 
     remeshQueue = std::move(requeue);
 
-    //  Receive finished meshes from the worker, upload to GPU ─
+    //  Receive finished meshes from the worker, upload to GPU (capped per frame during gameplay) ─
+    const int maxMeshUploads = isLoading ? 64 : 6;
+    int meshUploaded = 0;
     MeshResult meshResult;
-    while (worker->popFinishedMesh(meshResult))
+    while (meshUploaded < maxMeshUploads && worker->popFinishedMesh(meshResult))
     {
         if (meshResult.generation != worker->generation.load())
             continue;
@@ -321,6 +323,7 @@ void World::update(glm::vec3 cameraPos, glm::vec3 cameraFront,
         {
             OcclusionCulling::invalidate(queryIt->second);
         }
+        ++meshUploaded;
     }
 
     //  LOD system update ─
@@ -330,6 +333,11 @@ void World::update(glm::vec3 cameraPos, glm::vec3 cameraFront,
     constexpr unsigned int lodRequestRefreshFrames = 4;
     const bool refreshLODRequests = playerChunkChanged || worldUpdateFrame % lodRequestRefreshFrames == 0;
     updateLOD(playerChunkX, playerChunkZ, cameraPos, cameraFront, frustum, isLoading, refreshLODRequests);
+
+    // Event-driven liquid dynamics (bounded per frame). Static terrain
+    // liquids are not simulated.
+    if (!isLoading)
+        liquidDynamics.update(*this, dt);
 }
 
 //  draw — render full-detail regular chunks
@@ -677,6 +685,11 @@ void World::setBlock(int x, int y, int z, BlockType type)
     if (y < 0 || y >= Chunk::HEIGHT)
         return;
 
+    // A solid block takes priority over any liquid in the same cell;
+    // clearing a block to Air also removes a liquid in that cell.
+    if (chunk->getLiquid(lx, y, lz) != LiquidType::None)
+        chunk->setLiquid(lx, y, lz, LiquidType::None);
+
     chunk->blocks[lx][y][lz] = type;
     markChunkDirty(chunk);
 
@@ -693,6 +706,125 @@ void World::setBlock(int x, int y, int z, BlockType type)
     if (lz == Chunk::SIZE - 1)
         if (auto *n = getChunk(chunkX, chunkZ + 1))
             markChunkDirty(n);
+
+    // A changed solid can create/destroy falling or spreading liquid events.
+    liquidDynamics.notifyBlockChanged(*this, x, y, z);
+}
+
+LiquidType World::getLiquid(int x, int y, int z)
+{
+    Chunk *chunk = getChunk((int)std::floor((float)x / Chunk::SIZE),
+                            (int)std::floor((float)z / Chunk::SIZE));
+    if (!chunk)
+        return LiquidType::None;
+
+    int lx = x % Chunk::SIZE;
+    if (lx < 0)
+        lx += Chunk::SIZE;
+    int lz = z % Chunk::SIZE;
+    if (lz < 0)
+        lz += Chunk::SIZE;
+
+    if (y < 0 || y >= Chunk::HEIGHT)
+        return LiquidType::None;
+    return chunk->getLiquid(lx, y, lz);
+}
+
+uint8_t World::getLiquidLevel(int x, int y, int z)
+{
+    Chunk *chunk = getChunk((int)std::floor((float)x / Chunk::SIZE),
+                            (int)std::floor((float)z / Chunk::SIZE));
+    if (!chunk)
+        return 0;
+
+    int lx = x % Chunk::SIZE;
+    if (lx < 0)
+        lx += Chunk::SIZE;
+    int lz = z % Chunk::SIZE;
+    if (lz < 0)
+        lz += Chunk::SIZE;
+
+    if (y < 0 || y >= Chunk::HEIGHT)
+        return 0;
+    return chunk->liquids.getLevel(lx, y, lz);
+}
+
+void World::setLiquid(int x, int y, int z, LiquidType type)
+{
+    setLiquidLevel(x, y, z, type, 0);
+}
+
+void World::setLiquidLevel(int x, int y, int z, LiquidType type, uint8_t level)
+{
+    int chunkX = (int)std::floor((float)x / Chunk::SIZE);
+    int chunkZ = (int)std::floor((float)z / Chunk::SIZE);
+    Chunk *chunk = getChunk(chunkX, chunkZ);
+    if (!chunk)
+        return;
+
+    int lx = x % Chunk::SIZE;
+    if (lx < 0)
+        lx += Chunk::SIZE;
+    int lz = z % Chunk::SIZE;
+    if (lz < 0)
+        lz += Chunk::SIZE;
+    if (y < 0 || y >= Chunk::HEIGHT)
+        return;
+    // A solid block in the same cell takes priority.
+    if (chunk->blocks[lx][y][lz] != BlockType::Air)
+        return;
+    // Skip redundant updates to avoid unnecessary remeshes and queue churn.
+    if (chunk->getLiquid(lx, y, lz) == type &&
+        (type == LiquidType::None || chunk->liquids.getLevel(lx, y, lz) == level))
+        return;
+
+    chunk->liquids.setWithLevel(lx, y, lz, type, level);
+
+    markChunkDirty(chunk);
+    if (lx == 0)
+        if (auto *n = getChunk(chunkX - 1, chunkZ))
+            markChunkDirty(n);
+    if (lx == Chunk::SIZE - 1)
+        if (auto *n = getChunk(chunkX + 1, chunkZ))
+            markChunkDirty(n);
+    if (lz == 0)
+        if (auto *n = getChunk(chunkX, chunkZ - 1))
+            markChunkDirty(n);
+    if (lz == Chunk::SIZE - 1)
+        if (auto *n = getChunk(chunkX, chunkZ + 1))
+            markChunkDirty(n);
+
+    liquidDynamics.notifyLiquidChanged(*this, x, y, z);
+}
+
+void World::setLiquidSource(int x, int y, int z, LiquidType type)
+{
+    int chunkX = (int)std::floor((float)x / Chunk::SIZE);
+    int chunkZ = (int)std::floor((float)z / Chunk::SIZE);
+    Chunk *chunk = getChunk(chunkX, chunkZ);
+    if (!chunk) return;
+
+    int lx = x % Chunk::SIZE; if (lx < 0) lx += Chunk::SIZE;
+    int lz = z % Chunk::SIZE; if (lz < 0) lz += Chunk::SIZE;
+    if (y < 0 || y >= Chunk::HEIGHT) return;
+    if (chunk->blocks[lx][y][lz] != BlockType::Air) return;
+
+    // Store in LiquidStorage with source flag set.
+    chunk->liquids.setSource(lx, y, lz, type);
+    markChunkDirty(chunk);
+}
+
+bool World::isLiquidSource(int x, int y, int z)
+{
+    int chunkX = (int)std::floor((float)x / Chunk::SIZE);
+    int chunkZ = (int)std::floor((float)z / Chunk::SIZE);
+    Chunk *chunk = getChunk(chunkX, chunkZ);
+    if (!chunk) return false;
+
+    int lx = x % Chunk::SIZE; if (lx < 0) lx += Chunk::SIZE;
+    int lz = z % Chunk::SIZE; if (lz < 0) lz += Chunk::SIZE;
+    if (y < 0 || y >= Chunk::HEIGHT) return false;
+    return chunk->liquids.isSource(lx, y, lz);
 }
 
 //  unloadFarChunks — remove chunks that are too far from the player
@@ -885,10 +1017,10 @@ void World::updateLOD(int playerChunkX, int playerChunkZ, glm::vec3 cameraPos,
                       bool isLoading, bool refreshRequests)
 {
     // 1. Receive completed LOD results from worker (budgeted to avoid frame hitches)
-    constexpr int MAX_LOD_UPLOADS_PER_FRAME = 24;
+    const int maxLODUploads = isLoading ? 24 : 6;
     int uploaded = 0;
     LODMeshResult lodResult;
-    while (uploaded < MAX_LOD_UPLOADS_PER_FRAME && worker->popFinishedLODMesh(lodResult))
+    while (uploaded < maxLODUploads && worker->popFinishedLODMesh(lodResult))
     {
         if (lodResult.generation != worker->lodGeneration.load())
             continue;

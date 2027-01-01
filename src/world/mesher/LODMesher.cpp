@@ -1,5 +1,6 @@
 #include "LODMesher.h"
 #include "../TerrainGenerator.h"
+#include "../liquid/LiquidRenderer.h"
 #include "../terrain/FrostMountain.h"
 #include "../climate/FoliageTint.h"
 #include "../noise/FBMNoise.h"
@@ -15,11 +16,11 @@
 namespace
 {
 
-    // Push 1 vertex to the vertex buffer: [x, y, z, u, v, textureLayer, light, tintU, tintV]
+    // Push 1 vertex to the vertex buffer: [x, y, z, u, v, textureLayer, light, tintU, tintV, liquid]
     inline void pushVertex(std::vector<float> &vertexBuffer, float x,
                            float y, float z, float u, float v,
                            float textureLayer, float light,
-                           float tintU, float tintV)
+                           float tintU, float tintV, float liquid = 0.0f)
     {
         vertexBuffer.push_back(x);
         vertexBuffer.push_back(y);
@@ -30,6 +31,7 @@ namespace
         vertexBuffer.push_back(light);
         vertexBuffer.push_back(tintU);
         vertexBuffer.push_back(tintV);
+        vertexBuffer.push_back(liquid);
     }
 
     // Push indices for a quad made of 4 already-emitted vertices.
@@ -64,8 +66,6 @@ namespace
             return 4;
         if (blockType == BlockType::Basalt)
             return 5;
-        if (blockType == BlockType::Lava)
-            return 6;
         if (blockType == BlockType::Obsidian)
             return 7;
         if (blockType == BlockType::Ash)
@@ -78,8 +78,6 @@ namespace
             return 11;
         if (blockType == BlockType::Terracotta)
             return 12;
-        if (blockType == BlockType::Water)
-            return 13;
         if (blockType == BlockType::OakLog)
             return (faceAxis == 1) ? 15 : 14;
         if (blockType == BlockType::BirchLog)
@@ -130,6 +128,12 @@ namespace
             return 37;
         if (blockType == BlockType::SummitMarble)
             return 38;
+        if (blockType == BlockType::PalmLog)
+            return 39;
+        if (blockType == BlockType::PalmLeaves)
+            return 40;
+        if (blockType == BlockType::Coconut)
+            return 41;
         return 0;
     }
 
@@ -138,26 +142,31 @@ namespace
     // Emit horizontal top quad facing +Y
     void emitTopQuad(std::vector<float> &vertexBuffer, std::vector<unsigned int> &indexBuffer,
                      float minX, float maxX, float minZ, float maxZ, float y,
-                     BlockType blockType)
+                     BlockType blockType, LiquidType liquid = LiquidType::None)
     {
-        const float layer = (float)getTextureLayerForFace(blockType, 1, false);
+        const bool isLiquid = (liquid != LiquidType::None);
+        const float layer = isLiquid
+            ? (float)LiquidProperties::get(liquid).textureLayer
+            : (float)getTextureLayerForFace(blockType, 1, false);
+        const float liquidId = isLiquid ? static_cast<float>(liquid) : 0.0f;
+        const float topY = isLiquid ? (y - LiquidRenderer::surfaceYOffset(liquid)) : y;
         constexpr float light = 1.0f;
         const float u0 = minX, v0 = minZ;
         const float u1 = maxX, v1 = maxZ;
-        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 9);
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 10);
 
         // Biome colormap tint uv (CPU-computed, one lookup per quad).
         float tintU = 0.5f, tintV = 0.5f;
-        if (FoliageTint::isTintedLayer((int)layer))
+        if (!isLiquid && FoliageTint::isTintedLayer((int)layer))
             FoliageTint::computeUV((int)((minX + maxX) * 0.5f),
                                    (int)((minZ + maxZ) * 0.5f),
-                                   y, tintU, tintV);
+                                   topY, tintU, tintV);
 
         // CCW when seen from above
-        pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light, tintU, tintV);
-        pushVertex(vertexBuffer, maxX, y, maxZ, u1, v1, layer, light, tintU, tintV);
-        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light, tintU, tintV);
-        pushVertex(vertexBuffer, minX, y, minZ, u0, v0, layer, light, tintU, tintV);
+        pushVertex(vertexBuffer, minX, topY, maxZ, u0, v1, layer, light, tintU, tintV, liquidId);
+        pushVertex(vertexBuffer, maxX, topY, maxZ, u1, v1, layer, light, tintU, tintV, liquidId);
+        pushVertex(vertexBuffer, maxX, topY, minZ, u1, v0, layer, light, tintU, tintV, liquidId);
+        pushVertex(vertexBuffer, minX, topY, minZ, u0, v0, layer, light, tintU, tintV, liquidId);
 
         pushQuadIndices(indexBuffer, base, 0, 1, 2, 3);
     }
@@ -165,22 +174,26 @@ namespace
     // Emit horizontal bottom quad facing -Y
     void emitBottomQuad(std::vector<float> &vertexBuffer, std::vector<unsigned int> &indexBuffer,
                         float minX, float maxX, float minZ, float maxZ, float y,
-                        BlockType blockType)
+                        BlockType blockType, LiquidType liquid = LiquidType::None)
     {
-        const float layer = (float)getTextureLayerForFace(blockType, 1, true);
+        const bool isLiquid = (liquid != LiquidType::None);
+        const float layer = isLiquid
+            ? (float)LiquidProperties::get(liquid).textureLayer
+            : (float)getTextureLayerForFace(blockType, 1, true);
+        const float liquidId = isLiquid ? static_cast<float>(liquid) : 0.0f;
         constexpr float light = 0.55f;
         const float u0 = minX, v0 = minZ;
         const float u1 = maxX, v1 = maxZ;
-        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 9);
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 10);
 
         // Bottom caps never use tinted layers — neutral colormap center.
         const float tintU = 0.5f, tintV = 0.5f;
 
         // CCW looking from below (-Y)
-        pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light, tintU, tintV);
-        pushVertex(vertexBuffer, maxX, y, maxZ, u1, v1, layer, light, tintU, tintV);
-        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light, tintU, tintV);
-        pushVertex(vertexBuffer, minX, y, minZ, u0, v0, layer, light, tintU, tintV);
+        pushVertex(vertexBuffer, minX, y, maxZ, u0, v1, layer, light, tintU, tintV, liquidId);
+        pushVertex(vertexBuffer, maxX, y, maxZ, u1, v1, layer, light, tintU, tintV, liquidId);
+        pushVertex(vertexBuffer, maxX, y, minZ, u1, v0, layer, light, tintU, tintV, liquidId);
+        pushVertex(vertexBuffer, minX, y, minZ, u0, v0, layer, light, tintU, tintV, liquidId);
 
         pushQuadIndices(indexBuffer, base, 0, 3, 2, 1);
     }
@@ -188,40 +201,45 @@ namespace
     // Emit vertical quad along X plane (facing +X if !isBackFace, -X if isBackFace)
     void emitSideQuadX(std::vector<float> &vertexBuffer, std::vector<unsigned int> &indexBuffer,
                        float x, float minY, float maxY,
-                       float minZ, float maxZ, bool isBackFace, BlockType blockType)
+                       float minZ, float maxZ, bool isBackFace, BlockType blockType,
+                       LiquidType liquid = LiquidType::None)
     {
         if (minY >= maxY)
             return;
 
-        float layer = (float)getTextureLayerForFace(blockType, 0, isBackFace);
-        if (blockType == BlockType::Grass && (maxY - minY) > 2.0f)
+        const bool isLiquid = (liquid != LiquidType::None);
+        float layer = isLiquid
+            ? (float)LiquidProperties::get(liquid).textureLayer
+            : (float)getTextureLayerForFace(blockType, 0, isBackFace);
+        if (!isLiquid && blockType == BlockType::Grass && (maxY - minY) > 2.0f)
             layer = 3.0f; // Stone on sheer vertical cliff faces
+        const float liquidId = isLiquid ? static_cast<float>(liquid) : 0.0f;
         constexpr float light = 0.80f;
         const float u0 = minZ, v0 = minY;
         const float u1 = maxZ, v1 = maxY;
-        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 9);
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 10);
 
         // Biome colormap tint uv (grass side overlay / leaf walls).
         float tintU = 0.5f, tintV = 0.5f;
-        if (FoliageTint::isTintedLayer((int)layer))
+        if (!isLiquid && FoliageTint::isTintedLayer((int)layer))
             FoliageTint::computeUV((int)x, (int)((minZ + maxZ) * 0.5f),
                                    maxY, tintU, tintV);
 
         if (!isBackFace)
         {
             // +X normal
-            pushVertex(vertexBuffer, x, minY, minZ, u0, v0, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, x, maxY, minZ, u0, v1, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, x, maxY, maxZ, u1, v1, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, x, minY, maxZ, u1, v0, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, x, minY, minZ, u0, v0, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, x, maxY, minZ, u0, v1, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, x, maxY, maxZ, u1, v1, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, x, minY, maxZ, u1, v0, layer, light, tintU, tintV, liquidId);
         }
         else
         {
             // -X normal
-            pushVertex(vertexBuffer, x, minY, maxZ, u0, v0, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, x, maxY, maxZ, u0, v1, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, x, maxY, minZ, u1, v1, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, x, minY, minZ, u1, v0, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, x, minY, maxZ, u0, v0, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, x, maxY, maxZ, u0, v1, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, x, maxY, minZ, u1, v1, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, x, minY, minZ, u1, v0, layer, light, tintU, tintV, liquidId);
         }
 
         pushQuadIndices(indexBuffer, base, 0, 1, 2, 3);
@@ -327,6 +345,39 @@ namespace
         RawInterval intervals[kMaxVolcanicSpikeSpans + kMaxDesertSpikeSpans +
                               kMaxDesertFeatureSpans + kMaxFrostSpikeSpans + 4];
         int count = 0;
+
+        // Inland water-filled hollow: emit the carved ground body as one span
+        // and (when flooded) a separate water span above the lake bed so top
+        // faces and side walls resolve exact water/bed materials.
+        if (s.lake.active && s.contTop > 0 && s.contTop >= s.contBot)
+        {
+            const int finalBot = scanHourglassStemSpans(
+                wx, wz, s.floorH, s.contBot, stride, expandStemSpanTop,
+                s.pDepth, false, false, col);
+            LODSpan groundSpan;
+            groundSpan.topY = s.lake.groundTop;
+            groundSpan.bottomY = finalBot;
+            groundSpan.surfaceType =
+                ContinentLakes::sampleTopBlock(wx, wz, s.lake);
+            groundSpan.needsBottomCap = true;
+            groundSpan.needsSkirt = true;
+            groundSpan.lake = true;
+            col.spans.push_back(groundSpan);
+
+            if (s.lake.waterTop > s.lake.groundTop)
+            {
+                LODSpan waterSpan;
+                waterSpan.topY = s.lake.waterTop;
+                waterSpan.bottomY = s.lake.groundTop + 1;
+                waterSpan.surfaceType = BlockType::Air;
+                waterSpan.needsBottomCap = false;
+                waterSpan.needsSkirt = true;
+                waterSpan.lake = true;
+                waterSpan.liquid = LiquidType::Water;
+                col.spans.push_back(waterSpan);
+            }
+            return;
+        }
 
         if (s.volcanicStomach && s.stomachFloorY > s.floorH)
         {
@@ -464,40 +515,45 @@ namespace
     // Emit vertical quad along Z plane (facing +Z if !isBackFace, -Z if isBackFace)
     void emitSideQuadZ(std::vector<float> &vertexBuffer, std::vector<unsigned int> &indexBuffer,
                        float z, float minX, float maxX,
-                       float minY, float maxY, bool isBackFace, BlockType blockType)
+                       float minY, float maxY, bool isBackFace, BlockType blockType,
+                       LiquidType liquid = LiquidType::None)
     {
         if (minY >= maxY)
             return;
 
-        float layer = (float)getTextureLayerForFace(blockType, 2, isBackFace);
-        if (blockType == BlockType::Grass && (maxY - minY) > 2.0f)
+        const bool isLiquid = (liquid != LiquidType::None);
+        float layer = isLiquid
+            ? (float)LiquidProperties::get(liquid).textureLayer
+            : (float)getTextureLayerForFace(blockType, 2, isBackFace);
+        if (!isLiquid && blockType == BlockType::Grass && (maxY - minY) > 2.0f)
             layer = 3.0f; // Stone on sheer vertical cliff faces
+        const float liquidId = isLiquid ? static_cast<float>(liquid) : 0.0f;
         constexpr float light = 0.70f;
         const float u0 = minX, v0 = minY;
         const float u1 = maxX, v1 = maxY;
-        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 9);
+        const unsigned int base = static_cast<unsigned int>(vertexBuffer.size() / 10);
 
         // Biome colormap tint uv (grass side overlay / leaf walls).
         float tintU = 0.5f, tintV = 0.5f;
-        if (FoliageTint::isTintedLayer((int)layer))
+        if (!isLiquid && FoliageTint::isTintedLayer((int)layer))
             FoliageTint::computeUV((int)((minX + maxX) * 0.5f), (int)z,
                                    maxY, tintU, tintV);
 
         if (!isBackFace)
         {
             // +Z normal
-            pushVertex(vertexBuffer, maxX, minY, z, u0, v0, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, maxX, maxY, z, u0, v1, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, minX, maxY, z, u1, v1, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, minX, minY, z, u1, v0, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, maxX, minY, z, u0, v0, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, maxX, maxY, z, u0, v1, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, minX, maxY, z, u1, v1, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, minX, minY, z, u1, v0, layer, light, tintU, tintV, liquidId);
         }
         else
         {
             // -Z normal
-            pushVertex(vertexBuffer, minX, minY, z, u0, v0, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, minX, maxY, z, u0, v1, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, maxX, maxY, z, u1, v1, layer, light, tintU, tintV);
-            pushVertex(vertexBuffer, maxX, minY, z, u1, v0, layer, light, tintU, tintV);
+            pushVertex(vertexBuffer, minX, minY, z, u0, v0, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, minX, maxY, z, u0, v1, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, maxX, maxY, z, u1, v1, layer, light, tintU, tintV, liquidId);
+            pushVertex(vertexBuffer, maxX, minY, z, u1, v0, layer, light, tintU, tintV, liquidId);
         }
 
         pushQuadIndices(indexBuffer, base, 0, 1, 2, 3);
@@ -595,6 +651,21 @@ namespace
                               fy0, fy1, isBackFace, type);
         };
 
+        if (span.liquid != LiquidType::None)
+        {
+            const float fy0 = static_cast<float>(aY);
+            float fy1 = static_cast<float>(bY + 1);
+            if (bY == span.topY)
+                fy1 -= LiquidRenderer::surfaceYOffset(span.liquid);
+            if (isXAxis)
+                emitSideQuadX(outVertices, outIndices, borderCoord, fy0, fy1,
+                              minZ, maxZ, isBackFace, BlockType::Air, span.liquid);
+            else
+                emitSideQuadZ(outVertices, outIndices, borderCoord, minX, maxX,
+                              fy0, fy1, isBackFace, BlockType::Air, span.liquid);
+            return;
+        }
+
         if (span.volcanic && !pillarSpan)
         {
             int cursor = bY;
@@ -641,6 +712,59 @@ namespace
                 cursor = low - 1;
             }
             flushRun();
+            return;
+        }
+
+        // Inland lake spans: exact water/bed/body sample per Y matching the voxel
+        // generator so shoreline steps and lake walls stay consistent.
+        if (span.lake && !pillarSpan)
+        {
+            const ContinentLakeColumnSample lake =
+                ContinentLakes::sampleColumn(col.worldX, col.worldZ);
+            int lakeCursor = bY;
+            int lakeRunTop = -1;
+            int lakeRunBot = -1;
+            BlockType lakeRunType = BlockType::Air;
+            auto flushLakeRun = [&]()
+            {
+                if (lakeRunTop >= 0 && lakeRunBot <= lakeRunTop)
+                    emitSegment(lakeRunBot, lakeRunTop, lakeRunType);
+                lakeRunTop = -1;
+                lakeRunBot = -1;
+            };
+
+            while (lakeCursor >= aY)
+            {
+                const int step = (lakeCursor > bY - 4) ? 1 : std::max(1, stride);
+                const int low = std::max(aY, lakeCursor - step + 1);
+                const BlockType type = ContinentLakes::sampleBlockAt(
+                    col.worldX, col.worldZ, lakeCursor, lake);
+                if (type == BlockType::Air)
+                {
+                    flushLakeRun();
+                    lakeCursor = low - 1;
+                    continue;
+                }
+                if (lakeRunTop < 0)
+                {
+                    lakeRunType = type;
+                    lakeRunTop = lakeCursor;
+                    lakeRunBot = low;
+                }
+                else if (type == lakeRunType)
+                {
+                    lakeRunBot = low;
+                }
+                else
+                {
+                    flushLakeRun();
+                    lakeRunType = type;
+                    lakeRunTop = lakeCursor;
+                    lakeRunBot = low;
+                }
+                lakeCursor = low - 1;
+            }
+            flushLakeRun();
             return;
         }
 
@@ -742,14 +866,18 @@ namespace
                             RockPalette::lodVeneerBlock(span.surfaceType, col.worldX,
                                                         col.worldZ, veneerHi, bY, patch));
             int cursor = veneerLo - 1;
+            auto bodyMat = [&](int y) -> BlockType
+            {
+                const BlockType normal = RockPalette::lodSideBlock(
+                    span.surfaceType, col.worldX, col.worldZ, y, bY, patch);
+                return ContinentTerrain::blendBaseBlock(
+                    col.worldX, col.worldZ, y, col.floorH, col.pDepth, normal);
+            };
             while (cursor >= aY)
             {
-                const BlockType mat = RockPalette::lodSideBlock(
-                    span.surfaceType, col.worldX, col.worldZ, cursor, bY, patch);
+                const BlockType mat = bodyMat(cursor);
                 int bot = cursor;
-                while (bot > aY &&
-                       RockPalette::lodSideBlock(span.surfaceType, col.worldX,
-                                                 col.worldZ, bot - 1, bY, patch) == mat)
+                while (bot > aY && bodyMat(bot - 1) == mat)
                     --bot;
                 emitSegment(bot, cursor, mat);
                 cursor = bot - 1;
@@ -898,6 +1026,8 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
         col.worldZ = wz;
         const TerrainColumnSample s = TerrainGenerator::sampleColumnAt(wx, wz);
         col.dynamicFloorH = s.dynamicFloorH;
+        col.floorH = s.floorH;
+        col.pDepth = s.pDepth;
         col.hasPillar = s.hasPillar;
 
         // Tier 1 Hell Floor span: 0..floorH (pillars are part of floorH)
@@ -946,7 +1076,7 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                 const float botY = static_cast<float>(span.bottomY);
 
                 emitTopQuad(outVertices, outIndices, minX, maxX, minZ, maxZ,
-                            topY, span.surfaceType);
+                            topY, span.surfaceType, span.liquid);
 
                 if (span.needsBottomCap)
                 {
@@ -964,6 +1094,12 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
                             col.worldX, col.worldZ, span.bottomY);
                         if (botType == BlockType::Air)
                             botType = BlockType::FrostStone;
+                    }
+                    else if (!pillarSpan)
+                    {
+                        botType = ContinentTerrain::blendBaseBlock(
+                            col.worldX, col.worldZ, span.bottomY,
+                            col.floorH, col.pDepth, botType);
                     }
                     emitBottomQuad(outVertices, outIndices, minX, maxX, minZ, maxZ,
                                    botY, botType);
@@ -1056,6 +1192,8 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
         col.worldZ = wz;
         const TerrainColumnSample s = TerrainGenerator::sampleColumnAt(wx, wz);
         col.dynamicFloorH = s.dynamicFloorH;
+        col.floorH = s.floorH;
+        col.pDepth = s.pDepth;
         col.hasPillar = s.hasPillar;
 
         // 1. Tier 1: Hell Floor (pillars are part of floorH)
@@ -1105,7 +1243,7 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                 const float botY = static_cast<float>(span.bottomY);
 
                 emitTopQuad(outVertices, outIndices, minX, maxX, minZ, maxZ,
-                            topY, span.surfaceType);
+                            topY, span.surfaceType, span.liquid);
 
                 if (span.needsBottomCap)
                 {
@@ -1123,6 +1261,12 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
                             col.worldX, col.worldZ, span.bottomY);
                         if (botType == BlockType::Air)
                             botType = BlockType::FrostStone;
+                    }
+                    else if (!pillarSpan)
+                    {
+                        botType = ContinentTerrain::blendBaseBlock(
+                            col.worldX, col.worldZ, span.bottomY,
+                            col.floorH, col.pDepth, botType);
                     }
                     emitBottomQuad(outVertices, outIndices, minX, maxX, minZ, maxZ,
                                    botY, botType);

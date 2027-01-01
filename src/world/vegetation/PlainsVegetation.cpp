@@ -3,9 +3,11 @@
 #include "../biome/BiomeManager.h"
 #include "../climate/ClimateSampler.h"
 #include "../terrain/ContinentTerrain.h"
+#include "../terrain/ContinentLakes.h"
 #include "../terrain/DesertSpike.h"
 #include "../terrain/DesertTerrain.h"
 #include "../terrain/TerrainSampler.h"
+#include "../terrain/HellTerrain.h"
 #include "../terrain/FrostMountain.h"
 #include "../terrain/VolcanicMountain.h"
 #include "../../core/Setting.h"
@@ -29,7 +31,8 @@ enum class TreeArchetype : uint8_t
     UmbrellaCanopy = 1,
     WeepingWillow = 2,
     MultiStemBirch = 3,
-    GiantPine = 4
+    GiantPine = 4,
+    PalmTree = 5
 };
 
 struct TreeInstance
@@ -90,8 +93,9 @@ inline float hashFloat3D(int x, int y, int z, uint32_t seed)
 }
 
 bool isVegetatedGrassGround(int worldX, int worldZ, int &outGroundY,
-                              bool &outIsMountain)
+                              bool &outIsMountain, bool &outIsOasis)
 {
+    outIsOasis = false;
     const TerrainSample terrain = TerrainSampler::sample(worldX, worldZ);
     if (terrain.plateau < Setting::plateauThreshold)
         return false;
@@ -100,14 +104,53 @@ bool isVegetatedGrassGround(int worldX, int worldZ, int &outGroundY,
     if (h <= 46 || h >= Chunk::HEIGHT - 30)
         return false;
 
-    if (VolcanicMountain::getMask(worldX, worldZ) > 0.0f)
+    if (VolcanicMountain::isActiveAt(worldX, worldZ))
         return false;
-    if (FrostMountain::getMask(worldX, worldZ) > 0.0f)
+    if (FrostMountain::isActiveAt(worldX, worldZ))
         return false;
-    if (DesertTerrain::isActiveAt(worldX, worldZ))
+    const DesertTerrainColumnSample desert = DesertTerrain::sampleColumn(worldX, worldZ);
+    if (desert.active())
+    {
+        if (desert.type == DesertSubBiome::Oasis &&
+            desert.waterTop <= desert.groundTop &&
+            desert.groundTop > 46 && desert.groundTop < Chunk::HEIGHT - 30 &&
+            (desert.surfaceBlock == BlockType::Grass ||
+             desert.surfaceBlock == BlockType::Gypsum ||
+             desert.surfaceBlock == BlockType::Travertine ||
+             desert.surfaceBlock == BlockType::Sand ||
+             desert.surfaceBlock == BlockType::Terracotta))
+        {
+            const DesertTerrainColumnSample dN = DesertTerrain::sampleColumn(worldX, worldZ - 2);
+            const DesertTerrainColumnSample dS = DesertTerrain::sampleColumn(worldX, worldZ + 2);
+            const DesertTerrainColumnSample dE = DesertTerrain::sampleColumn(worldX + 2, worldZ);
+            const DesertTerrainColumnSample dW = DesertTerrain::sampleColumn(worldX - 2, worldZ);
+            const bool dryNeighbors =
+                (dN.waterTop <= dN.groundTop) && (dS.waterTop <= dS.groundTop) &&
+                (dE.waterTop <= dE.groundTop) && (dW.waterTop <= dW.groundTop);
+            if (dryNeighbors)
+            {
+                outGroundY = desert.groundTop;
+                outIsMountain = false;
+                outIsOasis = true;
+                return true;
+            }
+        }
         return false;
-    if (DesertSpike::getMask(worldX, worldZ) > 0.0f)
+    }
+    if (DesertSpike::isActiveAt(worldX, worldZ))
         return false;
+
+    // Keep trunks out of carved inland lake basins and their water surface.
+    // The overlays above are already known clear, so only the Hell pillar
+    // gate remains before skipping the expensive overlay re-check inside
+    // ContinentLakes.
+    if (HellTerrain::getPillarExtraHeight(worldX, worldZ) <= 0)
+    {
+        const ContinentLakeColumnSample lake = ContinentLakes::sampleColumn(
+            worldX, worldZ, &terrain, h, true);
+        if (lake.active)
+            return false;
+    }
 
     const float raw = (terrain.plateau - Setting::plateauThreshold) /
                       (1.0f - Setting::plateauThreshold);
@@ -201,12 +244,16 @@ const ClusterLayout &getCluster(int cellX, int cellZ, uint32_t seedBase)
                                  kClusterCellSize;
     const float clusterRadius = 46.0f + 28.0f * cellRand(6103u);
 
-    // Quick center check before spawning individual trees
+    // Quick center check before spawning individual trees. For oases, allow the
+    // cluster even if the exact center falls inside a water pool so palm trees
+    // reliably spawn on the surrounding dry banks and islands.
     int centerGroundY = 0;
     bool centerIsMountain = false;
-    if (!isVegetatedGrassGround(static_cast<int>(std::floor(clusterCenterX)),
-                                static_cast<int>(std::floor(clusterCenterZ)),
-                                centerGroundY, centerIsMountain))
+    bool centerIsOasis = false;
+    const int ccx = static_cast<int>(std::floor(clusterCenterX));
+    const int ccz = static_cast<int>(std::floor(clusterCenterZ));
+    const bool centerOk = isVegetatedGrassGround(ccx, ccz, centerGroundY, centerIsMountain, centerIsOasis);
+    if (!centerOk && DesertTerrain::sampleColumn(ccx, ccz).type != DesertSubBiome::Oasis)
     {
         slot.layout = layout;
         return slot.layout;
@@ -249,7 +296,8 @@ const ClusterLayout &getCluster(int cellX, int cellZ, uint32_t seedBase)
 
         int groundY = 0;
         bool isMountain = false;
-        if (!isVegetatedGrassGround(tx, tz, groundY, isMountain))
+        bool isOasis = false;
+        if (!isVegetatedGrassGround(tx, tz, groundY, isMountain, isOasis))
             continue;
 
         const uint32_t tSeed = hashCoords(tx, tz, seedBase + 6200u + static_cast<uint32_t>(attempt));
@@ -260,7 +308,12 @@ const ClusterLayout &getCluster(int cellX, int cellZ, uint32_t seedBase)
 
         const float archRoll = tRand(1u);
         TreeArchetype type = TreeArchetype::AncientOak;
-        if (isMountain)
+        if (isOasis)
+        {
+            // Oasis banks & islands: mostly tropical palm trees with coconuts, plus occasional pines.
+            type = (archRoll < 0.78f) ? TreeArchetype::PalmTree : TreeArchetype::GiantPine;
+        }
+        else if (isMountain)
         {
             // Mountain grass favors tall pines, ancient oaks, and birch
             if (archRoll < 0.48f) type = TreeArchetype::GiantPine;
@@ -322,6 +375,10 @@ const ClusterLayout &getCluster(int cellX, int cellZ, uint32_t seedBase)
             inst.height = 17 + static_cast<int>(std::floor(tRand(2u) * 8.0f));
             inst.canopyRadius = 5 + static_cast<int>(std::floor(tRand(3u) * 2.0f));
             break;
+        case TreeArchetype::PalmTree:
+            inst.height = 9 + static_cast<int>(std::floor(tRand(2u) * 7.0f));
+            inst.canopyRadius = 5 + static_cast<int>(std::floor(tRand(3u) * 2.0f));
+            break;
         }
 
         inst.canopyRadius = std::min(inst.canopyRadius, kMaxTreeCanopyRadius);
@@ -352,7 +409,8 @@ inline void setBlockInChunk(Chunk &chunk, int worldX, int y, int worldZ,
     if (cur == BlockType::Air ||
         (overwriteLeaves && (cur == BlockType::OakLeaves ||
                              cur == BlockType::BirchLeaves ||
-                             cur == BlockType::PineLeaves)))
+                             cur == BlockType::PineLeaves ||
+                             cur == BlockType::PalmLeaves)))
     {
         chunk.blocks[lx][y][lz] = bt;
         if (y > chunk.heightMap[lx][lz])
@@ -641,6 +699,89 @@ void rasterizeGiantPine(Chunk &chunk, const TreeInstance &tree)
     }
 }
 
+void rasterizePalmTree(Chunk &chunk, const TreeInstance &tree)
+{
+    auto tRand = [&](uint32_t salt)
+    {
+        return hashFloat(tree.x, tree.z, tree.seed + salt);
+    };
+
+    const int gy = tree.groundY;
+    const int H = tree.height;
+    const float leanAng = tRand(11u) * 6.28318530718f;
+    const float leanDist = 1.6f + 2.4f * tRand(12u);
+    const float cosL = std::cos(leanAng);
+    const float sinL = std::sin(leanAng);
+
+    // Curved palm trunk rising gracefully from groundY to crown.
+    int crownX = tree.x;
+    int crownZ = tree.z;
+    for (int i = 1; i <= H; ++i)
+    {
+        const float t = static_cast<float>(i) / static_cast<float>(H);
+        const float curve = t * t * leanDist;
+        const int tx = static_cast<int>(std::lround(static_cast<float>(tree.x) + cosL * curve));
+        const int tz = static_cast<int>(std::lround(static_cast<float>(tree.z) + sinL * curve));
+        const int ty = gy + i;
+        setBlockInChunk(chunk, tx, ty, tz, BlockType::PalmLog, true);
+        crownX = tx;
+        crownZ = tz;
+    }
+
+    const int crownY = gy + H;
+
+    // Hanging coconuts clustered directly underneath the palm crown.
+    static constexpr int kCocoDirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    for (int c = 0; c < 4; ++c)
+    {
+        if (tRand(30u + static_cast<uint32_t>(c)) < 0.72f)
+        {
+            const int cx = crownX + kCocoDirs[c][0];
+            const int cz = crownZ + kCocoDirs[c][1];
+            setBlockInChunk(chunk, cx, crownY - 1, cz, BlockType::Coconut, true);
+            if (tRand(40u + static_cast<uint32_t>(c)) < 0.35f)
+                setBlockInChunk(chunk, cx, crownY - 2, cz, BlockType::Coconut, false);
+        }
+    }
+
+    // Small center cap above the crown log.
+    setBlockInChunk(chunk, crownX, crownY + 1, crownZ, BlockType::PalmLeaves, false);
+
+    // 7 arching tropical palm fronds fanning outward and drooping at the tips.
+    const int frondCount = 6 + (tRand(21u) < 0.55f ? 1 : 0);
+    const float baseRot = tRand(22u) * 6.28318530718f;
+    for (int f = 0; f < frondCount; ++f)
+    {
+        const float ang = baseRot +
+            (6.28318530718f * static_cast<float>(f)) / static_cast<float>(frondCount) +
+            (tRand(50u + static_cast<uint32_t>(f)) - 0.5f) * 0.25f;
+        const float fx = std::cos(ang);
+        const float fz = std::sin(ang);
+        const int frondLen = 4 + (tRand(60u + static_cast<uint32_t>(f)) < 0.5f ? 1 : 0);
+
+        for (int s = 1; s <= frondLen; ++s)
+        {
+            const int wx = static_cast<int>(std::lround(static_cast<float>(crownX) + fx * static_cast<float>(s)));
+            const int wz = static_cast<int>(std::lround(static_cast<float>(crownZ) + fz * static_cast<float>(s)));
+            // Arch up near crown (s == 1..2), flat mid, droop downward at tip (s >= 4).
+            int dy = 0;
+            if (s <= 2) dy = 1;
+            else if (s == 3) dy = 0;
+            else if (s == 4) dy = -1;
+            else dy = -2;
+            setBlockInChunk(chunk, wx, crownY + dy, wz, BlockType::PalmLeaves, false);
+
+            // Slightly wider frond mid-blade.
+            if (s == 2 || s == 3)
+            {
+                const int px = static_cast<int>(std::lround(-fz));
+                const int pz = static_cast<int>(std::lround(fx));
+                setBlockInChunk(chunk, wx + px, crownY + dy, wz + pz, BlockType::PalmLeaves, false);
+            }
+        }
+    }
+}
+
 void rasterizeTree(Chunk &chunk, const TreeInstance &tree)
 {
     switch (tree.type)
@@ -659,6 +800,9 @@ void rasterizeTree(Chunk &chunk, const TreeInstance &tree)
         break;
     case TreeArchetype::GiantPine:
         rasterizeGiantPine(chunk, tree);
+        break;
+    case TreeArchetype::PalmTree:
+        rasterizePalmTree(chunk, tree);
         break;
     }
 }
@@ -761,7 +905,10 @@ TreeLODSample PlainsVegetation::sampleLODColumn(int worldX, int worldZ)
                     const int tBot = gy + 1;
                     const int tTop = gy + H;
                     const BlockType logBt = (tree.type == TreeArchetype::MultiStemBirch)
-                        ? BlockType::BirchLog : BlockType::OakLog;
+                        ? BlockType::BirchLog
+                        : ((tree.type == TreeArchetype::PalmTree)
+                               ? BlockType::PalmLog
+                               : BlockType::OakLog);
                     if (!out.hasTrunk || tTop > out.trunkTopY)
                     {
                         out.hasTrunk = true;
@@ -817,6 +964,13 @@ TreeLODSample PlainsVegetation::sampleLODColumn(int worldX, int worldZ)
                     cTop = gy + 5 + static_cast<int>(std::lround(
                         static_cast<float>(H - 3) * (1.0f - rn * 0.88f)));
                     leafBt = BlockType::PineLeaves;
+                    break;
+                }
+                case TreeArchetype::PalmTree:
+                {
+                    cBot = gy + H - 2;
+                    cTop = gy + H + 1;
+                    leafBt = BlockType::PalmLeaves;
                     break;
                 }
                 }

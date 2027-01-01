@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../block/BlockType.h"
+#include "../liquid/LiquidType.h"
+#include "TerrainSample.h"
 
 #include <algorithm>
 
@@ -39,6 +41,7 @@ struct DesertTerrainColumnSample
     float carveFactor = 0.0f; // canyon: 1 on floor, 0 at outer rim
     float transition = 0.0f;  // canyon: 0 on cliffs/floor, 0..1 outer rim blend
     float formation = 0.0f;   // mesa/badlands: formation footprint strength
+    unsigned char materialVariant = 0; // oasis: 0 = white travertine (oasis1), 1 = terracotta rim (oasis)
 
     int bridgeSpanCount = 0;
     DesertFeatureSpan bridgeSpans[kMaxDesertFeatureSpans];
@@ -75,7 +78,11 @@ struct DesertTerrainColumnSample
 class DesertTerrain
 {
 public:
-    static DesertTerrainColumnSample sampleColumn(int worldX, int worldZ);
+    // Callers that already sampled TerrainSampler / continent height can pass
+    // them in to avoid recomputing both per column.
+    static DesertTerrainColumnSample sampleColumn(int worldX, int worldZ,
+                                                  const TerrainSample *terrain = nullptr,
+                                                  int rawTopHint = -1);
     static bool isActiveAt(int worldX, int worldZ);
 
     // Highest solid Y at this column (water / arch included).
@@ -89,9 +96,13 @@ public:
     static BlockType sampleBridgeBlock(int worldX, int worldZ, int y,
                                        const DesertTerrainColumnSample &sample);
 
-    // Full column query (water / air / bridge / ground) matching generation.
+    // Full column query (solid / air / bridge / ground) matching generation.
     static BlockType sampleBlockAt(int worldX, int worldZ, int y,
                                    const DesertTerrainColumnSample &sample);
+
+    // Liquid query: true only inside the oasis water fill.
+    static LiquidType sampleLiquidAt(int worldX, int worldZ, int y,
+                                     const DesertTerrainColumnSample &sample);
 
     static const char *subBiomeName(DesertSubBiome type);
 };
