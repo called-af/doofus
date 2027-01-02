@@ -5,6 +5,7 @@ class Input
 {
 public:
     static bool w, a, s, d;
+    static bool wPressed; // one-frame W key-down edge (ignores auto-repeat)
     static bool b;   
     static bool bPressed;
     static bool oPressed;

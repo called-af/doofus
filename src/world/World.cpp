@@ -1,5 +1,6 @@
 #include "World.h"
 #include "TerrainGenerator.h"
+#include "mesher/LiquidMeshSplit.h"
 #include "../core/Setting.h"
 #include "../renderer/Frustum.h"
 #include "../renderer/ShadowMap.h"
@@ -550,9 +551,9 @@ void World::issueOcclusionQuery(OcclusionQuery &query,
     query.lastTestFrame = renderFrame;
 }
 
-void World::draw(const glm::vec3 &cameraPos, const glm::vec3 &cameraFront,
-                 const Frustum &frustum, const glm::mat4 &viewProjection,
-                 GLuint shaderID)
+void World::drawOpaque(const glm::vec3 &cameraPos, const glm::vec3 &cameraFront,
+                       const Frustum &frustum, const glm::mat4 &viewProjection,
+                       GLuint shaderID)
 {
     // Cache uniform locations once per shader (avoids glGetUniformLocation every frame)
     cacheUniformLocations(shaderID);
@@ -685,9 +686,13 @@ void World::setBlock(int x, int y, int z, BlockType type)
     if (y < 0 || y >= Chunk::HEIGHT)
         return;
 
-    // A solid block takes priority over any liquid in the same cell;
-    // clearing a block to Air also removes a liquid in that cell.
-    if (chunk->getLiquid(lx, y, lz) != LiquidType::None)
+    // Placing a solid block displaces integer liquid mass into connected open spaces
+    // instead of silently deleting it.
+    const LiquidType prevLiquid = chunk->getLiquid(lx, y, lz);
+    const uint8_t prevMass = (prevLiquid != LiquidType::None)
+        ? chunk->liquids.getMass(lx, y, lz)
+        : 0;
+    if (prevLiquid != LiquidType::None)
         chunk->setLiquid(lx, y, lz, LiquidType::None);
 
     chunk->blocks[lx][y][lz] = type;
@@ -707,7 +712,11 @@ void World::setBlock(int x, int y, int z, BlockType type)
         if (auto *n = getChunk(chunkX, chunkZ + 1))
             markChunkDirty(n);
 
-    // A changed solid can create/destroy falling or spreading liquid events.
+    if (prevLiquid != LiquidType::None && prevMass > 0 && type != BlockType::Air) {
+        liquidDynamics.displaceLiquid(*this, x, y, z, prevLiquid, prevMass);
+    }
+
+    // A changed solid clears nearby cooldown & wakes connected liquid.
     liquidDynamics.notifyBlockChanged(*this, x, y, z);
 }
 
@@ -749,52 +758,163 @@ uint8_t World::getLiquidLevel(int x, int y, int z)
     return chunk->liquids.getLevel(lx, y, lz);
 }
 
+uint8_t World::getLiquidMass(int x, int y, int z)
+{
+    Chunk *chunk = getChunk((int)std::floor((float)x / Chunk::SIZE),
+                            (int)std::floor((float)z / Chunk::SIZE));
+    if (!chunk || y < 0 || y >= Chunk::HEIGHT)
+        return 0;
+
+    int lx = x % Chunk::SIZE; if (lx < 0) lx += Chunk::SIZE;
+    int lz = z % Chunk::SIZE; if (lz < 0) lz += Chunk::SIZE;
+    return chunk->liquids.getMass(lx, y, lz);
+}
+
+float World::getLiquidVolume(int x, int y, int z)
+{
+    return static_cast<float>(getLiquidMass(x, y, z)) / static_cast<float>(LiquidStorage::kFullMass);
+}
+
+int World::getLiquidDepthAt(int x, int z, int y)
+{
+    int depth = 0;
+    int yy = y;
+    const LiquidType first = getLiquid(x, yy, z);
+    if (first == LiquidType::None)
+        return 0;
+    while (yy >= 0 && getLiquid(x, yy, z) == first) {
+        ++depth;
+        --yy;
+    }
+    return depth;
+}
+
 void World::setLiquid(int x, int y, int z, LiquidType type)
 {
-    setLiquidLevel(x, y, z, type, 0);
+    setLiquidMass(x, y, z, type, type == LiquidType::None ? 0 : LiquidStorage::kFullMass, true);
 }
 
 void World::setLiquidLevel(int x, int y, int z, LiquidType type, uint8_t level)
 {
+    if (type == LiquidType::None) {
+        setLiquidMass(x, y, z, LiquidType::None, 0, true);
+        return;
+    }
+    const int mass = std::clamp(static_cast<int>(LiquidStorage::kFullMass) - static_cast<int>(level) * 2,
+                                1, static_cast<int>(LiquidStorage::kFullMass));
+    setLiquidMass(x, y, z, type, static_cast<uint8_t>(mass), true);
+}
+
+void World::setLiquidVolume(int x, int y, int z, LiquidType type, float volume,
+                            bool wakeNeighbors)
+{
+    const int mass = (type == LiquidType::None || volume <= 0.0f)
+        ? 0
+        : std::clamp(static_cast<int>(std::lround(std::clamp(volume, 0.0f, 1.0f) * LiquidStorage::kFullMass)),
+                     0, static_cast<int>(LiquidStorage::kFullMass));
+    setLiquidMass(x, y, z, type, static_cast<uint8_t>(mass), wakeNeighbors);
+}
+
+void World::setLiquidMass(int x, int y, int z, LiquidType type, uint8_t mass,
+                          bool wakeNeighbors)
+{
     int chunkX = (int)std::floor((float)x / Chunk::SIZE);
     int chunkZ = (int)std::floor((float)z / Chunk::SIZE);
     Chunk *chunk = getChunk(chunkX, chunkZ);
-    if (!chunk)
+    if (!chunk || y < 0 || y >= Chunk::HEIGHT)
         return;
 
-    int lx = x % Chunk::SIZE;
-    if (lx < 0)
-        lx += Chunk::SIZE;
-    int lz = z % Chunk::SIZE;
-    if (lz < 0)
-        lz += Chunk::SIZE;
-    if (y < 0 || y >= Chunk::HEIGHT)
-        return;
-    // A solid block in the same cell takes priority.
+    int lx = x % Chunk::SIZE; if (lx < 0) lx += Chunk::SIZE;
+    int lz = z % Chunk::SIZE; if (lz < 0) lz += Chunk::SIZE;
     if (chunk->blocks[lx][y][lz] != BlockType::Air)
         return;
-    // Skip redundant updates to avoid unnecessary remeshes and queue churn.
-    if (chunk->getLiquid(lx, y, lz) == type &&
-        (type == LiquidType::None || chunk->liquids.getLevel(lx, y, lz) == level))
+
+    if (mass > LiquidStorage::kFullMass) mass = LiquidStorage::kFullMass;
+    const LiquidType finalType = (mass == 0) ? LiquidType::None : type;
+    const LiquidType oldType = chunk->getLiquid(lx, y, lz);
+    const uint8_t oldMass = chunk->liquids.getMass(lx, y, lz);
+
+    if (oldType == finalType && oldMass == mass)
         return;
 
-    chunk->liquids.setWithLevel(lx, y, lz, type, level);
+    chunk->liquids.setMass(lx, y, lz, finalType, mass);
 
-    markChunkDirty(chunk);
-    if (lx == 0)
-        if (auto *n = getChunk(chunkX - 1, chunkZ))
-            markChunkDirty(n);
-    if (lx == Chunk::SIZE - 1)
-        if (auto *n = getChunk(chunkX + 1, chunkZ))
-            markChunkDirty(n);
-    if (lz == 0)
-        if (auto *n = getChunk(chunkX, chunkZ - 1))
-            markChunkDirty(n);
-    if (lz == Chunk::SIZE - 1)
-        if (auto *n = getChunk(chunkX, chunkZ + 1))
-            markChunkDirty(n);
+    // Only remesh when type changes or mass changes by >= 1 visual tier (2 units).
+    if (oldType != finalType || std::abs(static_cast<int>(oldMass) - static_cast<int>(mass)) >= 2) {
+        markChunkDirty(chunk);
+        if (lx == 0)
+            if (auto *n = getChunk(chunkX - 1, chunkZ))
+                markChunkDirty(n);
+        if (lx == Chunk::SIZE - 1)
+            if (auto *n = getChunk(chunkX + 1, chunkZ))
+                markChunkDirty(n);
+        if (lz == 0)
+            if (auto *n = getChunk(chunkX, chunkZ - 1))
+                markChunkDirty(n);
+        if (lz == Chunk::SIZE - 1)
+            if (auto *n = getChunk(chunkX, chunkZ + 1))
+                markChunkDirty(n);
+    }
 
-    liquidDynamics.notifyLiquidChanged(*this, x, y, z);
+    if (wakeNeighbors)
+        liquidDynamics.notifyLiquidChanged(*this, x, y, z);
+}
+
+float World::injectLiquid(int x, int y, int z, LiquidType type, float amount)
+{
+    if (type == LiquidType::None || amount <= 0.0f || isSolid(x, y, z))
+        return 0.0f;
+
+    const LiquidType curType = getLiquid(x, y, z);
+    if (curType != LiquidType::None && curType != type)
+        return 0.0f;
+
+    const int curMass = (curType == type) ? getLiquidMass(x, y, z) : 0;
+    const int cap = static_cast<int>(LiquidStorage::kFullMass) - curMass;
+    if (cap <= 0)
+        return 0.0f;
+
+    const int wantMass = std::max(1, static_cast<int>(std::lround(amount * LiquidStorage::kFullMass)));
+    const int addMass = std::min(wantMass, cap);
+    setLiquidMass(x, y, z, type, static_cast<uint8_t>(curMass + addMass), true);
+
+    const float addedVol = static_cast<float>(addMass) / static_cast<float>(LiquidStorage::kFullMass);
+    liquidDynamics.recordInjectedVolume(addedVol);
+    return addedVol;
+}
+
+void World::setLiquidDrain(int x, int y, int z, bool enabled)
+{
+    liquidDynamics.setDrainCell(x, y, z, enabled);
+    if (enabled)
+        liquidDynamics.wakeNeighborhood(*this, x, y, z, 1);
+}
+
+void World::stepLiquidOnce()
+{
+    liquidDynamics.stepOnce(*this);
+}
+
+void World::recordLiquidDrained(double amount)
+{
+    liquidDynamics.recordDrainedVolume(amount);
+}
+
+double World::computeTotalLiquidVolume() const
+{
+    std::shared_lock lock(chunksMutex);
+    double total = 0.0;
+    for (const auto &[key, chunk] : chunks) {
+        if (chunk)
+            total += chunk->liquids.totalVolume();
+    }
+    return total;
+}
+
+WaterDiagnostics World::getWaterDiagnostics()
+{
+    liquidDynamics.syncCurrentVolume(*this);
+    return liquidDynamics.diagnostics();
 }
 
 void World::setLiquidSource(int x, int y, int z, LiquidType type)
@@ -1032,20 +1152,37 @@ void World::updateLOD(int playerChunkX, int playerChunkZ, glm::vec3 cameraPos,
         tile.tileX = lodResult.tileX;
         tile.tileZ = lodResult.tileZ;
         tile.level = lodResult.level;
-        tile.empty = lodResult.vertices.empty();
         tile.spawnTime = (float)(SDL_GetTicks() / 1000.0);
 
         int cov = 1 << (tile.level - 1);
         tile.minBounds = glm::vec3(tile.tileX * cov * Chunk::SIZE, 0.0f, tile.tileZ * cov * Chunk::SIZE);
         tile.maxBounds = glm::vec3((tile.tileX + 1) * cov * Chunk::SIZE, (float)Chunk::HEIGHT, (tile.tileZ + 1) * cov * Chunk::SIZE);
 
-        if (!tile.empty)
+        std::vector<float> opaqueVertices;
+        std::vector<unsigned int> opaqueIndices;
+        std::vector<float> liquidVertices;
+        std::vector<unsigned int> liquidIndices;
+        LiquidMeshSplit::splitIndexed(lodResult.vertices, lodResult.indices,
+                                      opaqueVertices, opaqueIndices,
+                                      liquidVertices, liquidIndices);
+
+        tile.empty = opaqueVertices.empty() && liquidVertices.empty();
+
+        if (!opaqueVertices.empty())
         {
             tile.mesh = std::make_unique<Mesh>(
-                lodResult.vertices.data(),
-                (unsigned int)(lodResult.vertices.size() * sizeof(float)),
-                lodResult.indices.data(),
-                (unsigned int)(lodResult.indices.size() * sizeof(unsigned int)));
+                opaqueVertices.data(),
+                (unsigned int)(opaqueVertices.size() * sizeof(float)),
+                opaqueIndices.data(),
+                (unsigned int)(opaqueIndices.size() * sizeof(unsigned int)));
+        }
+        if (!liquidVertices.empty())
+        {
+            tile.liquidMesh = std::make_unique<Mesh>(
+                liquidVertices.data(),
+                (unsigned int)(liquidVertices.size() * sizeof(float)),
+                liquidIndices.data(),
+                (unsigned int)(liquidIndices.size() * sizeof(unsigned int)));
         }
 
         lodTiles[key] = std::move(tile);
@@ -1367,8 +1504,69 @@ void World::collectLODTiles(int tx, int tz, int level,
     }
 }
 
-void World::drawLOD(const glm::vec3 &cameraPos, const Frustum &frustum,
-                    const glm::mat4 &viewProjection, GLuint shaderID)
+void World::drawLiquid(const glm::vec3 &cameraPos, const glm::vec3 &cameraFront,
+                       const Frustum &frustum, const glm::mat4 &viewProjection,
+                       GLuint shaderID)
+{
+    cacheUniformLocations(shaderID);
+
+    glUniform1f(uTimeLoc, (float)(SDL_GetTicks() / 1000.0));
+
+    const int playerChunkX = (int)std::floor(cameraPos.x / Chunk::SIZE);
+    const int playerChunkZ = (int)std::floor(cameraPos.z / Chunk::SIZE);
+    const int rd = Setting::renderDistance;
+    const int rdSq = rd * rd;
+
+    struct DistanceSortedChunk
+    {
+        float distanceSq;
+        Chunk *chunk;
+    };
+    std::vector<DistanceSortedChunk> visibleChunks;
+    visibleChunks.reserve(64);
+
+    for (auto &[key, chunk] : chunks)
+    {
+        if (!chunk || !chunk->liquidMesh)
+            continue;
+        const int dx = chunk->chunkX - playerChunkX;
+        const int dz = chunk->chunkZ - playerChunkZ;
+        if (dx * dx + dz * dz > rdSq)
+            continue;
+        if (!frustum.isBoxVisible(chunk->getMinBounds(), chunk->getMaxBounds()))
+            continue;
+
+        const glm::vec3 center = (chunk->getMinBounds() + chunk->getMaxBounds()) * 0.5f;
+        const glm::vec3 delta = center - cameraPos;
+        visibleChunks.push_back({glm::dot(delta, delta), chunk.get()});
+    }
+
+    std::sort(visibleChunks.begin(), visibleChunks.end(),
+              [](const DistanceSortedChunk &a, const DistanceSortedChunk &b) {
+                  return a.distanceSq < b.distanceSq;
+              });
+
+    for (const auto &item : visibleChunks)
+    {
+        glUniform1f(uSpawnTimeLoc, item.chunk->spawnTime);
+        item.chunk->drawLiquid();
+    }
+}
+
+void World::drawLODOpaque(const glm::vec3 &cameraPos, const Frustum &frustum,
+                          const glm::mat4 &viewProjection, GLuint shaderID)
+{
+    drawLODPass(cameraPos, frustum, shaderID, false);
+}
+
+void World::drawLODLiquid(const glm::vec3 &cameraPos, const Frustum &frustum,
+                          const glm::mat4 &viewProjection, GLuint shaderID)
+{
+    drawLODPass(cameraPos, frustum, shaderID, true);
+}
+
+void World::drawLODPass(const glm::vec3 &cameraPos, const Frustum &frustum,
+                        GLuint shaderID, bool liquid)
 {
     const int maxLevel = std::min(5, Setting::maxLODLevel);
     if (maxLevel <= 0 || lodTiles.empty())
@@ -1418,7 +1616,10 @@ void World::drawLOD(const glm::vec3 &cameraPos, const Frustum &frustum,
 
     for (LODTile *tile : tilesToDraw)
     {
-        if (!tile || tile->empty || !tile->mesh)
+        if (!tile || tile->empty)
+            continue;
+        Mesh *part = liquid ? tile->liquidMesh.get() : tile->mesh.get();
+        if (!part)
             continue;
 
         glm::vec3 center = (tile->minBounds + tile->maxBounds) * 0.5f;
@@ -1436,7 +1637,12 @@ void World::drawLOD(const glm::vec3 &cameraPos, const Frustum &frustum,
     {
         LODTile *tile = item.tile;
         glUniform1f(uSpawnTimeLoc, tile->spawnTime);
-        tile->mesh->draw();
+        if (liquid) {
+            if (tile->liquidMesh)
+                tile->liquidMesh->draw();
+        } else if (tile->mesh) {
+            tile->mesh->draw();
+        }
     }
 
     glUniform1i(uIsLODLoc, 0);

@@ -4,13 +4,13 @@
 #include "../block/BlockType.h"
 
 #include <algorithm>
-#include <cmath>
+#include <queue>
 
 // ── FlatKeySet ────────────────────────────────────────────────────────────────
 
 bool LiquidDynamics::FlatKeySet::insert(uint64_t key) {
     key = sanitize(key);
-    if (count_ >= kCapacity - (kCapacity >> 3)) // keep load <= 87.5%
+    if (count_ >= kCapacity - (kCapacity >> 3))
         return false;
 
     size_t idx = hash(key);
@@ -19,7 +19,7 @@ bool LiquidDynamics::FlatKeySet::insert(uint64_t key) {
     for (size_t probe = 0; probe < kCapacity; ++probe) {
         const uint64_t cur = slots_[idx];
         if (cur == key)
-            return false; // already present
+            return false;
         if (cur == kEmpty) {
             slots_[firstTomb < kCapacity ? firstTomb : idx] = key;
             ++count_;
@@ -51,19 +51,20 @@ void LiquidDynamics::FlatKeySet::erase(uint64_t key) {
 // ── LiquidDynamics ────────────────────────────────────────────────────────────
 
 LiquidDynamics::LiquidDynamics() {
-    for (auto &slot : wheel_)
-        slot.reserve(64);
-    overflow_.reserve(64);
+    activeQueue_.reserve(256);
+    workingQueue_.reserve(256);
 }
 
 void LiquidDynamics::reset() {
-    for (auto &slot : wheel_)
-        slot.clear();
-    overflow_.clear();
-    pending_.clear();
-    pendingCount_ = 0;
-    currentTick_  = 0;
-    accum_        = 0.0f;
+    activeQueue_.clear();
+    workingQueue_.clear();
+    activeSet_.clear();
+    blacklist_.clear();
+    drainCells_.clear();
+    activeCount_ = 0;
+    tickNumber_ = 0;
+    accum_ = 0.0f;
+    diag_ = WaterDiagnostics{};
 }
 
 uint64_t LiquidDynamics::cellKey(int x, int y, int z) {
@@ -73,252 +74,334 @@ uint64_t LiquidDynamics::cellKey(int x, int y, int z) {
     return (ux << 32) | (uz << 11) | uy;
 }
 
-int LiquidDynamics::delayToTicks(double seconds) {
-    if (seconds <= 0.0)
-        return 1;
-    const int ticks = static_cast<int>(std::ceil(seconds / kTickInterval));
-    return std::clamp(ticks, 1, kWheelSlots - 1);
+void LiquidDynamics::clearBlacklistNear(int x, int y, int z, int radius) {
+    for (int dx = -radius; dx <= radius; ++dx)
+        for (int dy = -radius; dy <= radius; ++dy)
+            for (int dz = -radius; dz <= radius; ++dz)
+                blacklist_.erase(cellKey(x + dx, y + dy, z + dz));
 }
 
-void LiquidDynamics::schedule(World &world, int x, int y, int z, double delaySeconds) {
-    if (pendingCount_ >= kMaxPending)
+void LiquidDynamics::enqueue(World &world, int x, int y, int z, bool ignoreBlacklist) {
+    if (activeCount_ >= kMaxActiveCells)
         return;
-
-    const LiquidType type = world.getLiquid(x, y, z);
-    if (type == LiquidType::None)
+    if (y < 0 || y >= LiquidStorage::HEIGHT)
+        return;
+    if (world.getLiquid(x, y, z) == LiquidType::None)
         return;
 
     const uint64_t key = cellKey(x, y, z);
-    if (!pending_.insert(key))
+    if (!ignoreBlacklist) {
+        auto it = blacklist_.find(key);
+        if (it != blacklist_.end()) {
+            if (static_cast<int32_t>(it->second - tickNumber_) > 0)
+                return;
+            blacklist_.erase(it);
+        }
+    } else {
+        blacklist_.erase(key);
+    }
+
+    if (!activeSet_.insert(key))
         return;
 
-    const int slot = static_cast<int>((currentTick_ + delayToTicks(delaySeconds)) & kWheelMask);
-    wheel_[slot].push_back({x, y, z, key});
-    ++pendingCount_;
+    activeQueue_.push_back({x, y, z, key});
+    ++activeCount_;
 }
 
-void LiquidDynamics::scheduleNeighborhood(World &world, int x, int y, int z,
-                                          double delaySeconds) {
-    static constexpr int kOffsets[7][3] = {
-        { 0, 0, 0}, { 1, 0, 0}, {-1, 0, 0},
-        { 0, 0, 1}, { 0, 0,-1}, { 0, 1, 0}, { 0,-1, 0}
-    };
-    for (const auto &o : kOffsets)
-        schedule(world, x + o[0], y + o[1], z + o[2], delaySeconds);
+void LiquidDynamics::wakeNeighborhood(World &world, int x, int y, int z, int radius) {
+    for (int dx = -radius; dx <= radius; ++dx)
+        for (int dy = -radius; dy <= radius; ++dy)
+            for (int dz = -radius; dz <= radius; ++dz)
+                enqueue(world, x + dx, y + dy, z + dz, false);
 }
 
 void LiquidDynamics::notifyBlockChanged(World &world, int x, int y, int z) {
-    scheduleNeighborhood(world, x, y, z, 0.0);
+    clearBlacklistNear(x, y, z, 2);
+    for (int dx = -1; dx <= 1; ++dx)
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dz = -1; dz <= 1; ++dz)
+                enqueue(world, x + dx, y + dy, z + dz, true);
 }
 
 void LiquidDynamics::notifyLiquidChanged(World &world, int x, int y, int z) {
-    const LiquidType type = world.getLiquid(x, y, z);
-    const double delay = (type != LiquidType::None)
-        ? LiquidProperties::get(type).flowInterval
-        : 0.0;
-    scheduleNeighborhood(world, x, y, z, delay);
+    clearBlacklistNear(x, y, z, 1);
+    wakeNeighborhood(world, x, y, z, 1);
 }
 
-int LiquidDynamics::columnHeight(World &world, int x, int y, int z,
-                                 LiquidType type) const {
-    int h = 0;
-    while (y >= 0 && world.getLiquid(x, y, z) == type) { ++h; --y; }
-    return h;
+void LiquidDynamics::setDrainCell(int x, int y, int z, bool enabled) {
+    const uint64_t key = cellKey(x, y, z);
+    if (enabled) drainCells_.insert(key);
+    else         drainCells_.erase(key);
 }
 
-bool LiquidDynamics::retainedBelow(World &world, int x, int y, int z,
-                                   LiquidType type, int count) const {
-    for (int i = 1; i <= count; ++i) {
-        if (y - i < 0 || world.getLiquid(x, y - i, z) != type)
-            return false;
-    }
-    return true;
+bool LiquidDynamics::isDrainCell(int x, int y, int z) const {
+    return drainCells_.find(cellKey(x, y, z)) != drainCells_.end();
 }
 
-void LiquidDynamics::process(World &world, int x, int y, int z) {
-    const LiquidType type = world.getLiquid(x, y, z);
-    if (type == LiquidType::None) return;
+void LiquidDynamics::recordInjectedVolume(double vol) {
+    diag_.injectedVolume += vol;
+    diag_.recomputeError();
+}
 
-    static constexpr int kDirs4[4][2] = {
-        { 1, 0}, {-1, 0}, { 0, 1}, { 0,-1}
+void LiquidDynamics::recordDrainedVolume(double vol) {
+    diag_.drainedVolume += vol;
+    diag_.recomputeError();
+}
+
+void LiquidDynamics::syncCurrentVolume(World &world) {
+    diag_.currentVolume = world.computeTotalLiquidVolume();
+    diag_.activeCells = activeCount_;
+    diag_.recomputeError();
+}
+
+uint8_t LiquidDynamics::displaceLiquid(World &world, int x, int y, int z,
+                                       LiquidType type, uint8_t mass) {
+    if (type == LiquidType::None || mass == 0)
+        return 0;
+
+    static constexpr int kDirs[6][3] = {
+        { 0, 1, 0},
+        { 1, 0, 0}, {-1, 0, 0}, { 0, 0, 1}, { 0, 0,-1},
+        { 0,-1, 0}
     };
+
+    struct Node { int x, y, z, dist; };
+    std::queue<Node> q;
+    std::unordered_set<uint64_t> visited;
+
+    visited.insert(cellKey(x, y, z));
+    for (const auto &d : kDirs) {
+        const int nx = x + d[0], ny = y + d[1], nz = z + d[2];
+        if (ny < 0 || ny >= LiquidStorage::HEIGHT) continue;
+        if (visited.insert(cellKey(nx, ny, nz)).second)
+            q.push({nx, ny, nz, 1});
+    }
+
+    int remaining = mass;
+    int displaced = 0;
+    constexpr int kMaxDist = 6;
+    constexpr int kMaxVisited = 128; // PhysEx FLUID_DISPLACEMENT_LIMIT
+
+    while (!q.empty() && remaining > 0 && static_cast<int>(visited.size()) <= kMaxVisited) {
+        const Node n = q.front();
+        q.pop();
+
+        if (!world.isSolid(n.x, n.y, n.z)) {
+            const LiquidType dstType = world.getLiquid(n.x, n.y, n.z);
+            if (dstType == LiquidType::None || dstType == type) {
+                const int dstMass = (dstType == type) ? world.getLiquidMass(n.x, n.y, n.z) : 0;
+                const int cap = static_cast<int>(LiquidStorage::kFullMass) - dstMass;
+                if (cap > 0) {
+                    const int add = std::min(remaining, cap);
+                    world.setLiquidMass(n.x, n.y, n.z, type, static_cast<uint8_t>(dstMass + add));
+                    clearBlacklistNear(n.x, n.y, n.z, 1);
+                    enqueue(world, n.x, n.y, n.z, true);
+                    remaining -= add;
+                    displaced += add;
+                }
+            }
+        }
+
+        if (n.dist < kMaxDist && remaining > 0) {
+            for (const auto &d : kDirs) {
+                const int nx = n.x + d[0], ny = n.y + d[1], nz = n.z + d[2];
+                if (ny < 0 || ny >= LiquidStorage::HEIGHT) continue;
+                if (world.isSolid(nx, ny, nz)) continue;
+                if (visited.insert(cellKey(nx, ny, nz)).second)
+                    q.push({nx, ny, nz, n.dist + 1});
+            }
+        }
+    }
+
+    diag_.displacedVolume += static_cast<double>(displaced) / LiquidStorage::kFullMass;
+    if (remaining > 0)
+        diag_.drainedVolume += static_cast<double>(remaining) / LiquidStorage::kFullMass;
+    diag_.recomputeError();
+    return static_cast<uint8_t>(displaced);
+}
+
+int LiquidDynamics::processCell(World &world, int x, int y, int z, bool &outKeepActive) {
+    outKeepActive = false;
+
+    const LiquidType type = world.getLiquid(x, y, z);
+    if (type == LiquidType::None)
+        return 0;
+
+    int mass = world.getLiquidMass(x, y, z);
+    if (mass <= 0)
+        return 0;
+
+    // Drainage boundary.
+    if (isDrainCell(x, y, z)) {
+        world.setLiquidMass(x, y, z, LiquidType::None, 0);
+        recordDrainedVolume(static_cast<double>(mass) / LiquidStorage::kFullMass);
+        clearBlacklistNear(x, y, z, 1);
+        wakeNeighborhood(world, x, y, z, 1);
+        return mass;
+    }
+
+    // Lava ticks slower than water for natural thick viscosity.
+    if (type == LiquidType::Lava && (tickNumber_ & 1u) != 0u) {
+        outKeepActive = true;
+        return 0;
+    }
+
+    // Lava × Water reaction.
     static constexpr int kDirs6[6][3] = {
         { 0,-1, 0}, { 0, 1, 0},
         { 1, 0, 0}, {-1, 0, 0}, { 0, 0, 1}, { 0, 0,-1}
     };
-
-    const bool isSource = world.isLiquidSource(x, y, z);
-
-    // ── Lava × Water interaction (applies to source lava too) ────────────
     if (type == LiquidType::Lava) {
         for (const auto &d : kDirs6) {
             if (world.getLiquid(x + d[0], y + d[1], z + d[2]) == LiquidType::Water) {
-                world.setLiquid(x, y, z, LiquidType::None);
-                world.setBlock(x, y, z, isSource ? BlockType::Obsidian
-                                                 : BlockType::Stone);
-                return;
+                const bool deep = (mass >= 14);
+                world.setLiquidMass(x, y, z, LiquidType::None, 0);
+                recordDrainedVolume(static_cast<double>(mass) / LiquidStorage::kFullMass);
+                world.setBlock(x, y, z, deep ? BlockType::Obsidian : BlockType::Stone);
+                return mass;
             }
         }
     }
 
-    const LiquidProperties &props = LiquidProperties::get(type);
-    const int maxSpread = std::max(1, props.maxSpread);
+    int moved = 0;
+    constexpr int kFull = static_cast<int>(LiquidStorage::kFullMass);
 
-    // Helper: spread horizontally into empty non-solid neighbours with nextLevel,
-    // preferring drop-off neighbours (downhill seeking) when any exist.
-    auto spreadLaterally = [&](int nextLevel) {
-        if (nextLevel > maxSpread)
-            return;
-
-        bool canSpread[4] = {};
-        bool isDropoff[4] = {};
-        bool anyDropoff   = false;
-
-        for (int d = 0; d < 4; ++d) {
-            const int nx = x + kDirs4[d][0];
-            const int nz = z + kDirs4[d][1];
-            if (world.isSolid(nx, y, nz))
-                continue;
-
-            const LiquidType nb = world.getLiquid(nx, y, nz);
-            if (nb == LiquidType::None) {
-                canSpread[d] = true;
-                if (y > 0 && !world.isSolid(nx, y - 1, nz) &&
-                    world.getLiquid(nx, y - 1, nz) == LiquidType::None) {
-                    isDropoff[d] = true;
-                    anyDropoff = true;
-                }
-            } else if (nb == type && !world.isLiquidSource(nx, y, nz)) {
-                const int nbLevel = world.getLiquidLevel(nx, y, nz);
-                if (nbLevel > nextLevel)
-                    world.setLiquidLevel(nx, y, nz, type, static_cast<uint8_t>(nextLevel));
+    // 1. Vertical gravity fall (exact integer mass conservation).
+    if (y > 0 && !world.isSolid(x, y - 1, z)) {
+        const LiquidType belowType = world.getLiquid(x, y - 1, z);
+        if (belowType == LiquidType::None || belowType == type) {
+            const int belowMass = (belowType == type) ? world.getLiquidMass(x, y - 1, z) : 0;
+            const int cap = kFull - belowMass;
+            if (cap > 0) {
+                const int transfer = std::min(mass, cap);
+                mass -= transfer;
+                moved += transfer;
+                world.setLiquidMass(x, y - 1, z, type, static_cast<uint8_t>(belowMass + transfer));
+                enqueue(world, x, y - 1, z, true);
+                if (y + 1 < LiquidStorage::HEIGHT && world.getLiquid(x, y + 1, z) == type)
+                    enqueue(world, x, y + 1, z, true);
             }
         }
+    }
 
-        for (int d = 0; d < 4; ++d) {
-            if (!canSpread[d])
-                continue;
-            if (anyDropoff && !isDropoff[d])
-                continue;
-            const int nx = x + kDirs4[d][0];
-            const int nz = z + kDirs4[d][1];
-            world.setLiquidLevel(nx, y, nz, type, static_cast<uint8_t>(nextLevel));
-        }
+    if (mass <= 0) {
+        world.setLiquidMass(x, y, z, LiquidType::None, 0);
+        return moved;
+    }
+
+    // 2. Horizontal equalization (PhysEx-style integer leveling).
+    static constexpr int kDirs4[4][2] = {
+        { 1, 0}, {-1, 0}, { 0, 1}, { 0,-1}
     };
 
-    // ── Source cells (permanent lakes / springs / lava pools) ────────────
-    // Never drained or moved, but will spill out when adjacent walls or
-    // floors are broken.
-    if (isSource) {
-        if (y > 0 && !world.isSolid(x, y - 1, z)) {
-            const LiquidType below = world.getLiquid(x, y - 1, z);
-            if (below == LiquidType::None) {
-                world.setLiquidLevel(x, y - 1, z, type, 1);
-                return;
-            }
-            if (below != type)
-                return;
+    for (int d = 0; d < 4 && mass > 0; ++d) {
+        const int nx = x + kDirs4[d][0];
+        const int nz = z + kDirs4[d][1];
+        if (world.isSolid(nx, y, nz))
+            continue;
+
+        const LiquidType nbType = world.getLiquid(nx, y, nz);
+        if (nbType != LiquidType::None && nbType != type)
+            continue;
+
+        const int nbMass = (nbType == type) ? world.getLiquidMass(nx, y, nz) : 0;
+        const int diff = mass - nbMass;
+
+        bool canDrop = false;
+        if (diff == 1 && nbMass == 0 && y > 0 && !world.isSolid(nx, y - 1, nz)) {
+            const LiquidType underNb = world.getLiquid(nx, y - 1, nz);
+            canDrop = (underNb == LiquidType::None ||
+                       (underNb == type && world.getLiquidMass(nx, y - 1, nz) < kFull));
         }
-        spreadLaterally(1);
-        return;
-    }
 
-    // ── Flowing cells: verify feeder & update level / drain if dry ───────
-    const bool fedFromAbove =
-        (y + 1 < LiquidStorage::HEIGHT && world.getLiquid(x, y + 1, z) == type);
+        if (diff < 2 && !canDrop)
+            continue;
 
-    int expectedLevel = 255;
-    if (fedFromAbove) {
-        // Falling liquid resets spread distance so waterfalls form pools.
-        expectedLevel = 1;
-    } else {
-        int minNbLevel = 255;
-        for (int d = 0; d < 4; ++d) {
-            const int nx = x + kDirs4[d][0];
-            const int nz = z + kDirs4[d][1];
-            if (world.getLiquid(nx, y, nz) != type)
-                continue;
-            const int nbLevel = world.isLiquidSource(nx, y, nz)
-                ? 0
-                : static_cast<int>(world.getLiquidLevel(nx, y, nz));
-            if (nbLevel < minNbLevel)
-                minNbLevel = nbLevel;
+        const int want = canDrop ? 1 : std::max(1, diff / 2);
+        const int transfer = std::min({want, mass, kFull - nbMass});
+        if (transfer <= 0)
+            continue;
+
+        mass -= transfer;
+        moved += transfer;
+        world.setLiquidMass(nx, y, nz, type, static_cast<uint8_t>(nbMass + transfer));
+
+        const bool strong = (transfer >= 2);
+        enqueue(world, nx, y, nz, strong);
+        if (strong) {
+            for (const auto &w : kDirs4)
+                enqueue(world, x + w[0], y, z + w[1], true);
+            if (y + 1 < LiquidStorage::HEIGHT && world.getLiquid(x, y + 1, z) == type)
+                enqueue(world, x, y + 1, z, true);
         }
-        if (minNbLevel < maxSpread)
-            expectedLevel = minNbLevel + 1;
     }
 
-    if (expectedLevel > maxSpread) {
-        // Lost feeder (e.g. hole was plugged) — drain naturally.
-        world.setLiquid(x, y, z, LiquidType::None);
-        return;
+    world.setLiquidMass(x, y, z, mass > 0 ? type : LiquidType::None,
+                        static_cast<uint8_t>(mass));
+
+    if (mass > 0 && moved > 0) {
+        outKeepActive = true;
+    } else if (mass > 0) {
+        // Put settled cell into cooldown blacklist (PhysEx pattern).
+        blacklist_[cellKey(x, y, z)] = tickNumber_ + kBlacklistCooldownTicks;
     }
 
-    const int myLevel = static_cast<int>(world.getLiquidLevel(x, y, z));
-    if (myLevel != expectedLevel) {
-        world.setLiquidLevel(x, y, z, type, static_cast<uint8_t>(expectedLevel));
-        return;
-    }
+    return moved;
+}
 
-    // ── Gravity (waterfalls drop straight down before fanning out) ───────
-    if (y > 0 && !world.isSolid(x, y - 1, z)) {
-        const LiquidType below = world.getLiquid(x, y - 1, z);
-        if (below == LiquidType::None) {
-            world.setLiquidLevel(x, y - 1, z, type, 1);
-            return;
+void LiquidDynamics::stepOnce(World &world) {
+    ++tickNumber_;
+    if ((tickNumber_ & 63u) == 0u && !blacklist_.empty()) {
+        for (auto it = blacklist_.begin(); it != blacklist_.end();) {
+            if (static_cast<int32_t>(it->second - tickNumber_) <= 0)
+                it = blacklist_.erase(it);
+            else
+                ++it;
         }
-        if (below != type)
-            return;
     }
 
-    // ── Lateral spread with downhill preference ──────────────────────────
-    // Don't spread sideways while suspended in mid-air above empty space.
-    if (y > 0 && !world.isSolid(x, y - 1, z) &&
-        world.getLiquid(x, y - 1, z) == LiquidType::None)
+    if (activeQueue_.empty()) {
+        diag_.lastStepFlux = 0.0;
+        diag_.activeCells = 0;
         return;
+    }
 
-    spreadLaterally(expectedLevel + 1);
+    workingQueue_.swap(activeQueue_);
+    activeQueue_.clear();
+
+    const size_t total = workingQueue_.size();
+    const size_t limit = std::min<size_t>(total, kMaxCellsPerTick);
+    int stepMass = 0;
+
+    for (size_t i = 0; i < limit; ++i) {
+        const Cell c = workingQueue_[i];
+        activeSet_.erase(c.key);
+        --activeCount_;
+
+        bool keepActive = false;
+        stepMass += processCell(world, c.x, c.y, c.z, keepActive);
+        if (keepActive)
+            enqueue(world, c.x, c.y, c.z, false);
+    }
+
+    for (size_t i = limit; i < total; ++i)
+        activeQueue_.push_back(workingQueue_[i]);
+
+    workingQueue_.clear();
+    diag_.lastStepFlux = static_cast<double>(stepMass) / LiquidStorage::kFullMass;
+    diag_.activeCells = activeCount_;
 }
 
 void LiquidDynamics::update(World &world, float dt) {
-    if (pendingCount_ == 0) {
+    if (activeCount_ == 0) {
         accum_ = 0.0f;
         return;
     }
-
     if (dt > 0.0f)
         accum_ = std::min(accum_ + dt, kMaxDtAccum);
-
-    // Run at most one simulation tick per render frame to prevent catch-up spikes.
     if (accum_ < kTickInterval)
         return;
     accum_ -= kTickInterval;
 
-    currentTick_ = (currentTick_ + 1) & kWheelMask;
-    auto &bucket = wheel_[currentTick_];
-    if (bucket.empty())
-        return;
-
-    // Move bucket out so newly scheduled cells for next ticks don't collide.
-    overflow_.swap(bucket);
-    bucket.clear();
-
-    const size_t total = overflow_.size();
-    const size_t limit = std::min<size_t>(total, kMaxEventsPerTick);
-
-    for (size_t i = 0; i < limit; ++i) {
-        const Cell c = overflow_[i];
-        pending_.erase(c.key);
-        --pendingCount_;
-        process(world, c.x, c.y, c.z);
-    }
-
-    // Defer any excess cells to the next tick (keeps frame time flat).
-    if (limit < total) {
-        auto &nextBucket = wheel_[(currentTick_ + 1) & kWheelMask];
-        for (size_t i = limit; i < total; ++i)
-            nextBucket.push_back(overflow_[i]);
-    }
-
-    overflow_.clear();
+    stepOnce(world);
 }

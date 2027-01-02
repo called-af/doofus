@@ -98,6 +98,7 @@ void main()
 {
     vec4 texColor = texture(atlas, vec3(fract(TexCoord), TexLayer));
     if (texColor.a < 0.01) discard;
+    float alpha = texColor.a;
 
     // Apply biome colormap tinting to grayscale grass & leaf textures.
     // On grass_side (Layer 1), only tint the grayscale grass overhang pixels
@@ -180,9 +181,32 @@ if (isLiquid) {
         vec3 lavaCore = texColor.rgb * vec3(1.35, 1.15, 0.85) * heatPulse;
         lit = mix(lit * 0.25 + lavaCore * uLiquidGlow[liquidId], lavaCore, uLiquidEmissive[liquidId] * 0.85);
     } else {
-        // Water: subtle animated surface glint.
-        vec3 waterGlint = vec3(0.04, 0.08, 0.12) * wave;
-        lit += waterGlint;
+        // Water: multi-frequency procedural ripples, Fresnel glint & subtle foam crest.
+        float w1 = sin(FragPos.x * 0.85 + FragPos.z * 0.75 + uTime * liquidWaveFreq);
+        float w2 = cos(FragPos.x * 1.45 - FragPos.z * 1.15 - uTime * liquidWaveFreq * 0.85);
+        float w3 = sin((FragPos.x - FragPos.z) * 2.35 + uTime * liquidWaveFreq * 1.35);
+        float ripple = (w1 * 0.45 + w2 * 0.35 + w3 * 0.20) * liquidWaveAmp;
+
+        vec3 viewDirW = normalize(cameraPos - FragPos);
+        float fresnel = pow(1.0 - max(dot(geomNormal, viewDirW), 0.0), 3.0);
+
+        // Use a smooth base tint with only a light texture contribution so the
+        // 16x16 atlas texels never read as blocky tiles across the surface.
+        vec3 waterAlbedo  = mix(vec3(0.20, 0.56, 0.80), texColor.rgb, 0.22);
+        vec3 waterLit     = waterAlbedo * light;
+        vec3 deepWater    = vec3(0.05, 0.20, 0.36) * light;
+        vec3 shallowWater = waterLit * vec3(0.86, 0.98, 1.06);
+        lit = mix(shallowWater, deepWater, clamp(fresnel * 0.58 + 0.16, 0.0, 0.78));
+
+        // Animated specular sky glint & subtle crest foam.
+        float crest = smoothstep(0.55, 0.95, 0.5 + 0.5 * ripple);
+        lit += vec3(0.08, 0.16, 0.22) * fresnel;
+        lit += vec3(0.045, 0.085, 0.11) * (0.5 + 0.5 * ripple);
+        lit = mix(lit, vec3(0.86, 0.93, 0.97) * max(light, vec3(0.35)), crest * 0.14);
+
+        // Fresnel-driven opacity: water is clearer looking straight down, and
+        // nearly mirror-opaque at grazing angles / from a distance.
+        alpha = mix(0.92, 0.98, clamp(fresnel, 0.0, 1.0));
     }
 }
 else if (TexLayer == 9) {
@@ -207,8 +231,10 @@ else if (TexLayer == 9) {
 
     vec3 color = mix(effectiveFogColor, lit, ff);
 
+    if (isLiquid && uLiquidEmissive[liquidId] <= 0.001)
+        alpha = mix(1.0, alpha, ff);
+
     // ─── Spawn animation: fade-in ────────────────────────────────────────────
-    float alpha = texColor.a;
     if (vSpawnT < 1.0) {
         float fadeStart = (uIsLOD == 1) ? 0.3 : 0.0;
         float fadeT     = clamp((vSpawnT - fadeStart) / (1.0 - fadeStart), 0.0, 1.0);

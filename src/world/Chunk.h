@@ -40,7 +40,8 @@ public:
   BlockType blocks[SIZE][HEIGHT][SIZE];
   LiquidStorage liquids;
 
-  std::unique_ptr<Mesh> mesh;
+  std::unique_ptr<Mesh> mesh;       // opaque geometry
+  std::unique_ptr<Mesh> liquidMesh; // transparent liquids (drawn after all opaque)
 
   glm::vec3 getMinBounds() const;
   glm::vec3 getMaxBounds() const;
@@ -58,7 +59,8 @@ public:
   void generateMeshData();
   void uploadMesh();
 
-  void draw();
+  void draw();       // draws opaque geometry
+  void drawLiquid(); // draws liquid geometry
 
   inline LiquidType getLiquid(int x, int y, int z) const {
     return liquids.get(x, y, z);

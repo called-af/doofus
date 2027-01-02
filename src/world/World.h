@@ -26,14 +26,22 @@ public:
     void update(glm::vec3 cameraPos, glm::vec3 cameraFront,
                 const Frustum& frustum, bool isLoading, float dt = 0.0f);
 
-    // Draw all full-detail chunks visible within the frustum
-    void draw(const glm::vec3& cameraPos, const glm::vec3& cameraFront,
-              const Frustum& frustum, const glm::mat4& viewProjection,
-              GLuint shaderID);
+    // Opaque terrain drawing (all full-detail chunks / LOD tiles)
+    void drawOpaque(const glm::vec3& cameraPos, const glm::vec3& cameraFront,
+                    const Frustum& frustum, const glm::mat4& viewProjection,
+                    GLuint shaderID);
 
-    // Draw all LOD tiles — called after draw() in Scene, with uIsLOD=1
-    void drawLOD(const glm::vec3& cameraPos, const Frustum& frustum,
-                 const glm::mat4& viewProjection, GLuint shaderID);
+    // Transparent liquid drawing — called after all opaque passes with depth
+    // writes disabled so blending never occludes terrain behind the surface.
+    void drawLiquid(const glm::vec3& cameraPos, const glm::vec3& cameraFront,
+                    const Frustum& frustum, const glm::mat4& viewProjection,
+                    GLuint shaderID);
+
+    // LOD opaque / liquid passes (uIsLOD=1)
+    void drawLODOpaque(const glm::vec3& cameraPos, const Frustum& frustum,
+                       const glm::mat4& viewProjection, GLuint shaderID);
+    void drawLODLiquid(const glm::vec3& cameraPos, const Frustum& frustum,
+                       const glm::mat4& viewProjection, GLuint shaderID);
 
     // Draw nearby full-detail chunks into the directional shadow map.
     void drawShadowMap(ShadowMap& shadowMap, const glm::vec3& focus,
@@ -44,17 +52,39 @@ public:
     int  getHeight(int x, int z);
     void setBlock(int x, int y, int z, BlockType type);
 
-    //  Liquid operations (separate storage, never BlockType)
+    //  Liquid operations (separate sparse integer-mass storage, never BlockType)
     LiquidType getLiquid(int x, int y, int z);
+    uint8_t    getLiquidMass(int x, int y, int z);
     uint8_t    getLiquidLevel(int x, int y, int z);
+    float      getLiquidVolume(int x, int y, int z);
+
+    // Depth of liquid in the column at (x,z) measured downward from y:
+    // counts consecutive liquid cells of the same type starting at y.
+    // Returns 0 when (x,y,z) is not liquid.
+    int       getLiquidDepthAt(int x, int z, int y);
+
     void       setLiquid(int x, int y, int z, LiquidType type);
+    void       setLiquidMass(int x, int y, int z, LiquidType type, uint8_t mass,
+                             bool wakeNeighbors = false);
     void       setLiquidLevel(int x, int y, int z, LiquidType type, uint8_t level);
+    void       setLiquidVolume(int x, int y, int z, LiquidType type, float volume,
+                               bool wakeNeighbors = false);
 
-    // Mark a cell as a permanent source (terrain-placed; never drained).
-    // TerrainGenerator calls this instead of setLiquid for all static liquid.
+    // Inject continuous liquid volume into a cell (updates diagnostics & wakes solver).
+    float      injectLiquid(int x, int y, int z, LiquidType type, float amount);
+
+    // Explicit drainage boundary & deterministic tick APIs.
+    void       setLiquidDrain(int x, int y, int z, bool enabled);
+    void       stepLiquidOnce();
+    void       recordLiquidDrained(double amount);
+
+    // Diagnostics & conservation tracking.
+    double           computeTotalLiquidVolume() const;
+    WaterDiagnostics getWaterDiagnostics();
+    LiquidDynamics  &getLiquidDynamics() { return liquidDynamics; }
+
+    // Terrain placement helper: fills with full mass (16).
     void setLiquidSource(int x, int y, int z, LiquidType type);
-
-    // Returns true if the cell at (x,y,z) is a permanent source cell.
     bool isLiquidSource(int x, int y, int z);
 
     //  Chunk access 
@@ -131,7 +161,8 @@ private:
         int tileX = 0;
         int tileZ = 0;
         int level = 1;
-        std::unique_ptr<Mesh> mesh;
+        std::unique_ptr<Mesh> mesh;       // opaque geometry
+        std::unique_ptr<Mesh> liquidMesh; // transparent liquids
         bool empty = false;
         float spawnTime = -1.0f;
         glm::vec3 minBounds{0.0f};
@@ -172,6 +203,9 @@ private:
     void updateLOD(int playerChunkX, int playerChunkZ, glm::vec3 cameraPos,
                    glm::vec3 cameraFront, const Frustum& frustum,
                    bool isLoading, bool refreshRequests);
+
+    void drawLODPass(const glm::vec3& cameraPos, const Frustum& frustum,
+                     GLuint shaderID, bool liquid);
 
     // Submit a LOD mesh build request to the worker with directional priority
     void requestLODTile(int tileX, int tileZ, int level, int priority);

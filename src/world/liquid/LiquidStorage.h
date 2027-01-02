@@ -5,100 +5,94 @@
 
 #include <cstdint>
 #include <memory>
+#include <shared_mutex>
 
-// Lazy, sparse per-column vertical run storage for liquid cells.
+// Ultra-compact, thread-safe sparse vertical run storage (PhysEx-inspired).
 //
-// Design (v2 overhaul)
-// --------------------
-// - Dry chunks (the majority of the world) pay ONLY 8 bytes (a null unique_ptr)
-//   instead of ~25 KB of zero-initialized arrays and memset overhead.
-// - Storage is allocated lazily on the first non-None write and tracks cached
-//   [minY, maxY] bounds so GreedyMesher skips empty Y ranges in O(1).
-// - Source bits live in a flat bitfield inside Data to keep run iteration hot.
-//
-// Source semantics
+// Memory footprint
 // ----------------
-// A "source" cell is a terrain-placed, permanent liquid cell — LiquidDynamics
-// never drains or moves it (though source lava touching water still turns into
-// Obsidian).
+// - Dry chunks (majority of the world): null unique_ptr (8 bytes + mutex).
+// - Wet chunks: Run is ONLY 6 bytes (bottomY, topY, type, mass[1..16]).
+//   Zero per-cell velocity/pressure/temperature bloat for static lakes.
+// - kMaxRunsPerColumn = 8 -> ~12.8 KB per wet chunk (10x smaller than float cells).
+// - Integer mass units (0..16) guarantee exact conservation and clean greedy meshing.
 class LiquidStorage {
 public:
     static constexpr int SIZE   = 16;
     static constexpr int HEIGHT = Setting::worldHeight;
-    static constexpr int kMaxRunsPerColumn = 12;
+    static constexpr int kMaxRunsPerColumn = 8;
+    static constexpr uint8_t kFullMass = 16;
 
     struct Run {
         uint16_t bottomY = 0;
         uint16_t topY    = 0;
         uint8_t  type    = 0; // LiquidType
-        uint8_t  level   = 0; // 0 = source/full, 1..7 = flowing distance
+        uint8_t  mass    = kFullMass; // 1..16 (16 = full voxel)
     };
 
     struct Column {
         uint8_t runCount = 0;
-        Run     runs[kMaxRunsPerColumn];
+        Run     runs[kMaxRunsPerColumn]{};
     };
 
     LiquidStorage() = default;
     ~LiquidStorage() = default;
 
-    // Non-copyable (unique_ptr), movable.
+    // Non-copyable, non-movable (owns shared_mutex; Chunk is held via shared_ptr).
     LiquidStorage(const LiquidStorage &) = delete;
     LiquidStorage &operator=(const LiquidStorage &) = delete;
-    LiquidStorage(LiquidStorage &&) noexcept = default;
-    LiquidStorage &operator=(LiquidStorage &&) noexcept = default;
+    LiquidStorage(LiquidStorage &&) = delete;
+    LiquidStorage &operator=(LiquidStorage &&) = delete;
 
     void reset();
     void clearColumn(int x, int z);
 
-    // ── Type & level queries ──────────────────────────────────────────────
+    // ── Queries (shared lock) ─────────────────────────────────────────────
     LiquidType get(int x, int y, int z) const;
-    uint8_t    getLevel(int x, int y, int z) const;
+    uint8_t    getMass(int x, int y, int z) const; // 0 = empty, 1..16 = mass
+    float      getVolume(int x, int y, int z) const;
+    uint8_t    getLevel(int x, int y, int z) const; // legacy 0..7 tier
 
-    // ── Type mutations ────────────────────────────────────────────────────
-    // set() sets a single cell's type (level 0) and preserves its source flag.
+    // ── Mutations (exclusive lock) ────────────────────────────────────────
     void set(int x, int y, int z, LiquidType type);
-
-    // setWithLevel() sets both type and flow level (0 = source/full, 1..7 = flowing).
+    void setMass(int x, int y, int z, LiquidType type, uint8_t mass);
+    void setVolume(int x, int y, int z, LiquidType type, float volume);
     void setWithLevel(int x, int y, int z, LiquidType type, uint8_t level);
 
-    // setSource() sets the type (level 0) AND marks the cell as a permanent source.
+    // Terrain placement helper: fills with full mass (16). No infinite source blocks.
     void setSource(int x, int y, int z, LiquidType type);
-
-    // fillRun() fills a Y span with a liquid type and optionally marks source.
-    void fillRun(int x, int z, int bottomY, int topY, LiquidType type,
-                 bool markSource = false);
-
-    // ── Source flag queries ───────────────────────────────────────────────
     bool isSource(int x, int y, int z) const;
-    void clearSource(int x, int y, int z);
 
-    // ── O(1) metadata & misc ──────────────────────────────────────────────
-    int           runCount(int x, int z) const;
-    const Column &column(int x, int z)   const;
-    bool          hasAny()               const { return data_ && data_->totalRuns > 0; }
-    int           minY()                 const { return data_ ? data_->minY : HEIGHT; }
-    int           maxY()                 const { return data_ ? data_->maxY : -1; }
+    // fillRun() fills a Y span with full mass (16).
+    void fillRun(int x, int z, int bottomY, int topY, LiquidType type,
+                 bool /*markTerrain*/ = false);
+
+    // ── Metadata & diagnostics (shared lock) ──────────────────────────────
+    int      runCount(int x, int z) const;
+    Column   column(int x, int z)   const;
+    bool     hasAny()               const;
+    int      minY()                 const;
+    int      maxY()                 const;
+    uint64_t totalMass()            const;
+    double   totalVolume()          const;
 
 private:
-    static constexpr int kWords = (HEIGHT + 31) / 32;
-
     struct Data {
-        Column   columns[SIZE][SIZE]{};
-        uint32_t sourceMap[SIZE][SIZE][kWords]{};
-        int      totalRuns = 0;
-        int      minY      = HEIGHT;
-        int      maxY      = -1;
+        Column columns[SIZE][SIZE]{};
+        int    totalRuns = 0;
+        int    minY      = HEIGHT;
+        int    maxY      = -1;
     };
 
-    std::unique_ptr<Data> data_;
+    mutable std::shared_mutex mutex_;
+    std::unique_ptr<Data>     data_;
 
     static bool validColumn(int x, int z) {
         return x >= 0 && x < SIZE && z >= 0 && z < SIZE;
     }
 
-    Data &ensureData();
-    void  updateBoundsAfterWrite(int bottomY, int topY);
-    void  setSourceBit(int x, int y, int z, bool val);
-    bool  getSourceBit(int x, int y, int z) const;
+    Data      &ensureDataUnlocked();
+    void       updateBoundsAfterWriteUnlocked(int bottomY, int topY);
+    const Run *findRunUnlocked(int x, int y, int z) const;
+    void       setMassUnlocked(int x, int y, int z, LiquidType type, uint8_t mass);
 };

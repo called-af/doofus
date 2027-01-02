@@ -1,6 +1,7 @@
 #include "Chunk.h"
 #include "World.h"
 #include "mesher/GreedyMesher.h"
+#include "mesher/LiquidMeshSplit.h"
 #include <cstring>
 #include <glm/glm.hpp>
 #include <iostream>
@@ -44,22 +45,29 @@ void Chunk::generateMeshData() {
 }
 
 void Chunk::uploadMesh() {
-    empty.store(pendingVertices.empty());
+    std::vector<float> opaqueVertices;
+    std::vector<float> liquidVertices;
+    LiquidMeshSplit::splitUnindexed(pendingVertices, opaqueVertices, liquidVertices);
 
-    if (pendingVertices.empty()) {
-        mesh.reset();
-        return;
-    }
+    empty.store(opaqueVertices.empty() && liquidVertices.empty());
 
-    const unsigned int size = pendingVertices.size() * sizeof(float);
-    if (!mesh) {
-        mesh = std::make_unique<Mesh>(pendingVertices.data(), size);
-        // Record spawn time only when mesh is first created
-        spawnTime = (float)(SDL_GetTicks() / 1000.0);
-    } else {
-        mesh->update(pendingVertices.data(), size);
-        // Remesh (dirty update) does not reset animation — tile has already appeared
-    }
+    auto uploadPart = [&](std::unique_ptr<Mesh> &slot, std::vector<float> &verts) {
+        if (verts.empty()) {
+            slot.reset();
+            return;
+        }
+        const unsigned int size = verts.size() * sizeof(float);
+        if (!slot) {
+            slot = std::make_unique<Mesh>(verts.data(), size);
+            // Record spawn time only when geometry is first created
+            if (spawnTime < 0.0f)
+                spawnTime = (float)(SDL_GetTicks() / 1000.0);
+        } else {
+            slot->update(verts.data(), size);
+        }
+    };
+    uploadPart(mesh, opaqueVertices);
+    uploadPart(liquidMesh, liquidVertices);
 
     pendingVertices.clear();
 }
@@ -67,6 +75,11 @@ void Chunk::uploadMesh() {
 void Chunk::draw() {
   if (mesh)
     mesh->draw();
+}
+
+void Chunk::drawLiquid() {
+  if (liquidMesh)
+    liquidMesh->draw();
 }
 
 glm::vec3 Chunk::getMinBounds() const {

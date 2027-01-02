@@ -2,6 +2,7 @@
 #include <cstdlib>
 
 bool Input::w = false;
+bool Input::wPressed = false;
 bool Input::a = false;
 bool Input::s = false;
 bool Input::d = false;
@@ -27,6 +28,7 @@ float Input::mouseY = 0.0f;
 
 void Input::beginFrame()
 {
+    wPressed = false;
     escapePressed = false;
     bPressed = false;
     oPressed = false;
@@ -52,7 +54,10 @@ void Input::handleEvent(SDL_Event& e)
     if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
         bool pressed = (e.type == SDL_EVENT_KEY_DOWN);
         switch (e.key.key) {
-        case SDLK_W: w = pressed; break;
+        case SDLK_W:
+            w = pressed;
+            if (pressed && !e.key.repeat) wPressed = true;
+            break;
         case SDLK_A: a = pressed; break;
         case SDLK_S: s = pressed; break;
         case SDLK_D: d = pressed; break;

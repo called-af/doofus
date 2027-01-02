@@ -445,11 +445,24 @@ void Scene::render()
     glCullFace(GL_BACK);
     glFrontFace(GL_CCW);
 
-    // Terrain is opaque. Keeping blending disabled ensures maximum early depth rejection.
-    glDisable(GL_BLEND);
+    // Enable alpha blending so transparent textures (like water.png) render transparently
+    // directly from their PNG alpha channel without shader hacks.
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    world.draw(camera.position, camera.front, frustum, projection * view, shader->id);
-    world.drawLOD(camera.position, frustum, projection * view, shader->id);
+    // Pass 1: all opaque terrain (depth writes on).
+    glDepthMask(GL_TRUE);
+    world.drawOpaque(camera.position, camera.front, frustum, projection * view, shader->id);
+    world.drawLODOpaque(camera.position, frustum, projection * view, shader->id);
+
+    // Pass 2: transparent liquids after opaque so blending never hides terrain
+    // behind the surface via depth writes.
+    glDepthMask(GL_FALSE);
+    world.drawLiquid(camera.position, camera.front, frustum, projection * view, shader->id);
+    world.drawLODLiquid(camera.position, frustum, projection * view, shader->id);
+    glDepthMask(GL_TRUE);
+
+    glDisable(GL_BLEND);
 
     /*
         PLAYER MODEL

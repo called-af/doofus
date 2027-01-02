@@ -119,22 +119,87 @@ void PlayerController::update(Camera &camera, TransformComponent &transform,
     if (Input::d)
       moveDir += right;
 
+    const int px = (int)std::floor(transform.position.x);
+    const int pz = (int)std::floor(transform.position.z);
+    const int feetY  = (int)std::floor(transform.position.y + 0.15f);
+    const int waistY = (int)std::floor(transform.position.y + 0.90f);
+    const int headY  = (int)std::floor(transform.position.y + 1.50f);
+
+    const bool feetInLiquid  = world.getLiquidVolume(px, feetY, pz)  > 0.12f;
+    const bool waistInLiquid = world.getLiquidVolume(px, waistY, pz) > 0.12f;
+    const bool headInLiquid  = world.getLiquidVolume(px, headY, pz)  > 0.12f;
+    const bool anyBodyInLiquid = feetInLiquid || waistInLiquid || headInLiquid;
+
+    // Water interaction: a single block of water is walkable; only when
+    // the column holds more than one block of liquid below the body does
+    // the swimming mode engage. Lava never enables swimming.
+    int probeY = feetY;
+    if (!feetInLiquid && waistInLiquid)
+        probeY = waistY;
+    else if (!feetInLiquid && !waistInLiquid && headInLiquid)
+        probeY = headY;
+    const int waterDepth = world.getLiquidDepthAt(px, pz, probeY);
+    const bool inWater =
+        anyBodyInLiquid && waterDepth > 1 &&
+        world.getLiquid(px, probeY, pz) == LiquidType::Water;
+    const bool atSurface     = inWater && !headInLiquid;
+
+    // Sprint-swim: Ctrl+W (hold) or double-tap W while in water.
+    if (inWater) {
+      if (Input::wPressed) {
+        if (wDoubleTapTimer > 0.0f)
+          wDoubleTapSprint = true;
+        wDoubleTapTimer = 0.30f;
+      } else if (wDoubleTapTimer > 0.0f) {
+        wDoubleTapTimer -= dt;
+      }
+      if (!Input::w)
+        wDoubleTapSprint = false;
+    } else {
+      wDoubleTapTimer = 0.0f;
+      wDoubleTapSprint = false;
+    }
+    const bool sprintSwim = inWater && Input::w &&
+                            (Input::lctrl || wDoubleTapSprint);
+
+    const float swimSpeed = Setting::moveSpeed * (sprintSwim ? 1.10f : 0.72f);
     if (glm::length(moveDir) > 0.0f) {
       moveDir = glm::normalize(moveDir);
 
-      rigidbody.velocity.x = moveDir.x * Setting::moveSpeed;
-
-      rigidbody.velocity.z = moveDir.z * Setting::moveSpeed;
+      rigidbody.velocity.x = moveDir.x * (inWater ? swimSpeed : Setting::moveSpeed);
+      rigidbody.velocity.z = moveDir.z * (inWater ? swimSpeed : Setting::moveSpeed);
     } else {
       rigidbody.velocity.x = 0.0f;
       rigidbody.velocity.z = 0.0f;
     }
 
     /*
-        JUMP
+        JUMP / SWIM (Space = swim up / climb block at surface, LShift = dive down,
+        Ctrl+W or double-tap W = sprint-swim)
     */
 
-    if (Input::space && rigidbody.grounded) {
+    if (inWater) {
+      if (Input::space) {
+        if (atSurface) {
+          // Check if there is a solid block directly in front to climb onto.
+          glm::vec3 ahead = transform.position + flatFront * 0.75f;
+          const int ax = (int)std::floor(ahead.x);
+          const int az = (int)std::floor(ahead.z);
+          const bool ledgeAhead =
+              world.isSolid(ax, feetY, az) || world.isSolid(ax, waistY, az);
+          rigidbody.velocity.y = ledgeAhead ? 9.2f : 5.0f;
+        } else {
+          // Dive upward toward surface.
+          rigidbody.velocity.y = 5.2f;
+        }
+      } else if (Input::lshift) {
+        // Dive downward.
+        rigidbody.velocity.y = -5.2f;
+      } else {
+        // Gentle neutral sink / float at surface.
+        rigidbody.velocity.y = atSurface ? 0.0f : -1.1f;
+      }
+    } else if (Input::space && rigidbody.grounded) {
       rigidbody.velocity.y = rigidbody.jumpForce;
     }
 

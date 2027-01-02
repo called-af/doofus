@@ -16,6 +16,7 @@ struct FaceMaskCell {
   int textureLayerId;  // layer index in GL_TEXTURE_2D_ARRAY
   LiquidType liquid;   // owning liquid when blockType == Air
   bool lowerTopEdge;   // true on liquid side faces whose top is exposed to air
+  uint8_t volumeTier;  // 0..16 quantized continuous volume (16 = full voxel)
 };
 
 // Helper: push 1 vertex to the vertex buffer
@@ -267,6 +268,30 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
     return LiquidType::None;
   };
 
+  auto getLiquidMassWithNeighbors = [&](int lx, int ly, int lz) -> uint8_t {
+    if (ly < 0 || ly >= Chunk::HEIGHT)
+      return 0;
+
+    if (lx >= 0 && lx < Chunk::SIZE && lz >= 0 && lz < Chunk::SIZE)
+      return chunk.liquids.getMass(lx, ly, lz);
+
+    if (lx < 0)
+      return neighborNX ? neighborNX->liquids.getMass(lx + Chunk::SIZE, ly, lz)
+                        : 0;
+    if (lx >= Chunk::SIZE)
+      return neighborPX ? neighborPX->liquids.getMass(lx - Chunk::SIZE, ly, lz)
+                        : 0;
+
+    if (lz < 0)
+      return neighborNZ ? neighborNZ->liquids.getMass(lx, ly, lz + Chunk::SIZE)
+                        : 0;
+    if (lz >= Chunk::SIZE)
+      return neighborPZ ? neighborPZ->liquids.getMass(lx, ly, lz - Chunk::SIZE)
+                        : 0;
+
+    return 0;
+  };
+
   int minLiquidY = Chunk::HEIGHT;
   int maxLiquidY = -1;
   auto accumulateLiquidBounds = [&](const Chunk *c) {
@@ -292,7 +317,12 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
     return 0; // air
   };
 
-  FaceMaskCell faceMask[Chunk::SIZE * Chunk::HEIGHT * Chunk::SIZE];
+  // A single 2D slice is at most SIZE * HEIGHT (128 KB instead of 2.1 MB on stack).
+  static constexpr int kMaxSliceCells =
+      (Chunk::SIZE * Chunk::HEIGHT > Chunk::SIZE * Chunk::SIZE)
+          ? (Chunk::SIZE * Chunk::HEIGHT)
+          : (Chunk::SIZE * Chunk::SIZE);
+  FaceMaskCell faceMask[kMaxSliceCells];
   int chunkDimensions[3] = {Chunk::SIZE, Chunk::HEIGHT, Chunk::SIZE};
   int currentPos[3];
   int stepAlongAxis[3];
@@ -334,33 +364,57 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
           const int kindA = cellKind(blockA, liquidA);
           const int kindB = cellKind(blockB, liquidB);
 
-          if (kindA != kindB || (kindA == 1 && liquidA != liquidB)) {
-            const bool ownerIsA = (kindA > kindB) ||
-                                  (kindA == 1 && kindB == 1 &&
-                                   static_cast<uint8_t>(liquidA) > static_cast<uint8_t>(liquidB));
+          uint8_t tierA = 8;
+          uint8_t tierB = 8;
+          if (kindA == 1) {
+            const uint8_t mA = getLiquidMassWithNeighbors(currentPos[0], ay, currentPos[2]);
+            tierA = static_cast<uint8_t>(std::clamp((mA + 1) / 2, 1, 8));
+          }
+          if (kindB == 1) {
+            const uint8_t mB = getLiquidMassWithNeighbors(
+                currentPos[0] + stepAlongAxis[0], by,
+                currentPos[2] + stepAlongAxis[2]);
+            tierB = static_cast<uint8_t>(std::clamp((mB + 1) / 2, 1, 8));
+          }
+
+          // Emit a face when:
+          // - solid/liquid/air boundary changes
+          // - two different liquid species meet
+          // - two side-by-side cells of the same liquid have different heights (waterfall/step side texture!)
+          const bool liquidHeightStep =
+              (faceAxis != 1 && kindA == 1 && kindB == 1 && liquidA == liquidB && tierA != tierB);
+
+          if (kindA != kindB || (kindA == 1 && liquidA != liquidB) || liquidHeightStep) {
+            const bool ownerIsA = liquidHeightStep
+                ? (tierA > tierB)
+                : ((kindA > kindB) ||
+                   (kindA == 1 && kindB == 1 &&
+                    static_cast<uint8_t>(liquidA) > static_cast<uint8_t>(liquidB)));
             int ownerKind = ownerIsA ? kindA : kindB;
             bool ownerBack = !ownerIsA;
             int ownerLayer;
             BlockType ownerBlock = BlockType::Air;
             LiquidType ownerLiquid = LiquidType::None;
             bool lowerTop = false;
+            uint8_t ownerVolTier = 8;
             if (ownerKind == 2) {
               ownerBlock = ownerIsA ? blockA : blockB;
               ownerLayer = getTextureLayerForFace(ownerBlock, faceAxis, ownerBack);
             } else {
               ownerLiquid = ownerIsA ? liquidA : liquidB;
               ownerLayer = LiquidProperties::get(ownerLiquid).textureLayer;
+              const int ox = currentPos[0] + (ownerIsA ? 0 : stepAlongAxis[0]);
+              const int oy = currentPos[1] + (ownerIsA ? 0 : stepAlongAxis[1]);
+              const int oz = currentPos[2] + (ownerIsA ? 0 : stepAlongAxis[2]);
+              ownerVolTier = ownerIsA ? tierA : tierB;
               if (faceAxis != 1) {
-                const int ox = currentPos[0] + (ownerIsA ? 0 : stepAlongAxis[0]);
-                const int oy = currentPos[1] + (ownerIsA ? 0 : stepAlongAxis[1]);
-                const int oz = currentPos[2] + (ownerIsA ? 0 : stepAlongAxis[2]);
                 lowerTop = (getBlockWithNeighbors(ox, oy + 1, oz) == BlockType::Air &&
                             getLiquidWithNeighbors(ox, oy + 1, oz) != ownerLiquid);
               }
             }
-            faceMask[maskIndex++] = {ownerBlock, ownerBack, ownerLayer, ownerLiquid, lowerTop};
+            faceMask[maskIndex++] = {ownerBlock, ownerBack, ownerLayer, ownerLiquid, lowerTop, ownerVolTier};
           } else {
-            faceMask[maskIndex++] = {BlockType::Air, false, -1, LiquidType::None, false};
+            faceMask[maskIndex++] = {BlockType::Air, false, -1, LiquidType::None, false, 8};
           }
         }
 
@@ -388,7 +442,8 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
                 neighbor.isBackFace != currentCell.isBackFace ||
                 neighbor.textureLayerId != currentCell.textureLayerId ||
                 neighbor.liquid != currentCell.liquid ||
-                neighbor.lowerTopEdge != currentCell.lowerTopEdge)
+                neighbor.lowerTopEdge != currentCell.lowerTopEdge ||
+                neighbor.volumeTier != currentCell.volumeTier)
               break;
             mergedWidth++;
           }
@@ -405,7 +460,8 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
                   neighbor.isBackFace != currentCell.isBackFace ||
                   neighbor.textureLayerId != currentCell.textureLayerId ||
                   neighbor.liquid != currentCell.liquid ||
-                  neighbor.lowerTopEdge != currentCell.lowerTopEdge) {
+                  neighbor.lowerTopEdge != currentCell.lowerTopEdge ||
+                  neighbor.volumeTier != currentCell.volumeTier) {
                 canExpandDown = true;
                 break;
               }
@@ -438,9 +494,11 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
           float corner3z = corner0z + dvStep[2];
 
           // Pull liquid top faces and exposed top edges of liquid side faces
-          // down slightly so the liquid looks recessed and stays seamless.
+          // down based on actual continuous volume so shallow streams & draining
+          // lakes smoothly lower instead of staying locked to block height.
           if (currentCell.liquid != LiquidType::None) {
-            const float offset = LiquidRenderer::surfaceYOffset(currentCell.liquid);
+            const float vol = static_cast<float>(currentCell.volumeTier) / 8.0f;
+            const float offset = LiquidRenderer::surfaceYOffset(currentCell.liquid, vol);
             if (faceAxis == 1 && !currentCell.isBackFace) {
               corner0y -= offset;
               corner1y -= offset;
@@ -489,7 +547,7 @@ void GreedyMesher::build(const Chunk &chunk, Chunk *neighborNX,
           for (int v = 0; v < mergedHeight; v++) {
             for (int u = 0; u < mergedWidth; u++) {
               faceMask[getMaskIndex(uPos + u, vPos + v)] = {BlockType::Air,
-                                                            false, -1, LiquidType::None, false};
+                                                            false, -1, LiquidType::None, false, 16};
             }
           }
 

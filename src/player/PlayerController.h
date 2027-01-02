@@ -30,6 +30,10 @@ private:
 
   bool bHeld = false;
 
+  // Sprint-swim (Minecraft-like): hold Ctrl+W or double-tap W while in water.
+  float wDoubleTapTimer = 0.0f;
+  bool wDoubleTapSprint = false;
+
   int lastBreakTick = 0;
   int lastPlaceTick = 0;
 };

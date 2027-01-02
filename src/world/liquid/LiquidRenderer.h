@@ -13,19 +13,16 @@ struct LiquidRenderer {
 
     // ── Surface Y offset ─────────────────────────────────────────────────
     // Returns how much to pull the top face DOWN from the integer block top,
-    // in world units.  Gives a visual "depth below the rim" feeling without
-    // any per-cell fill-level storage.
-    //
-    // Rules of thumb used here:
-    //   Water   — very shallow offset (0.09 blocks). Fast-moving, mostly full.
-    //   Lava    — deeper offset (0.18 blocks). Viscous, sluggish surface.
-    //   Default — 0 (solid-block-like, flush top).
-    static constexpr float surfaceYOffset(LiquidType type) {
-        switch (type) {
-        case LiquidType::Water: return 0.09f;
-        case LiquidType::Lava:  return 0.18f;
-        default:                return 0.0f;
-        }
+    // in world units, driven by actual continuous water volume [0..1].
+    //   volume = 1.0  -> subtle rim inset (0.09 for water, 0.18 for lava)
+    //   volume < 1.0  -> proportional surface height (smooth shallow puddles)
+    static constexpr float surfaceYOffset(LiquidType type, float volume = 1.0f) {
+        const float clamped = (volume < 0.08f) ? 0.08f : ((volume > 1.0f) ? 1.0f : volume);
+        const float rimInset = (type == LiquidType::Water) ? 0.09f
+                             : (type == LiquidType::Lava)  ? 0.18f
+                             : 0.0f;
+        const float fullSurface = 1.0f - rimInset;
+        return 1.0f - (clamped * fullSurface);
     }
 
     // ── Emissive light contribution ───────────────────────────────────────

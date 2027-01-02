@@ -381,8 +381,26 @@ namespace
 
         if (s.volcanicStomach && s.stomachFloorY > s.floorH)
         {
-            col.spans.push_back({s.stomachFloorY, s.floorH + 1,
-                                 s.stomachFloorSurface, true, true, true});
+            if (s.stomachFloorLiquid != LiquidType::None)
+            {
+                // Solid basin below the lava floor layer, plus a
+                // single lava layer at the stomach floor.
+                col.spans.push_back({s.stomachFloorY - 1, s.floorH + 1,
+                                     s.stomachFloorSurface, true, true, true});
+                LODSpan lavaSpan;
+                lavaSpan.topY = s.stomachFloorY;
+                lavaSpan.bottomY = s.stomachFloorY;
+                lavaSpan.surfaceType = BlockType::Air;
+                lavaSpan.needsBottomCap = false;
+                lavaSpan.needsSkirt = true;
+                lavaSpan.liquid = s.stomachFloorLiquid;
+                col.spans.push_back(lavaSpan);
+            }
+            else
+            {
+                col.spans.push_back({s.stomachFloorY, s.floorH + 1,
+                                     s.stomachFloorSurface, true, true, true});
+            }
         }
         if (s.contTop > 0 && s.contTop >= s.contBot)
         {
@@ -491,6 +509,32 @@ namespace
                 continue;
             }
             merged[mergedCount++] = cur;
+        }
+
+        // Oasis water: solid spans stop at the carved ground top; the
+        // water column above it is emitted as a separate liquid span.
+        if (s.desertTerrain.active() && s.desertTerrain.waterTop > s.desertTerrain.groundTop)
+        {
+            const int oasisGroundTop = s.desertTerrain.groundTop;
+            int finalCount = 0;
+            for (int i = 0; i < mergedCount; ++i)
+            {
+                if (merged[i].bottom > oasisGroundTop)
+                    continue; // fully inside the water fill
+                if (merged[i].top > oasisGroundTop)
+                    merged[i].top = oasisGroundTop;
+                merged[finalCount++] = merged[i];
+            }
+            mergedCount = finalCount;
+
+            LODSpan oasisSpan;
+            oasisSpan.topY = s.desertTerrain.waterTop;
+            oasisSpan.bottomY = oasisGroundTop + 1;
+            oasisSpan.surfaceType = BlockType::Air;
+            oasisSpan.needsBottomCap = false;
+            oasisSpan.needsSkirt = true;
+            oasisSpan.liquid = LiquidType::Water;
+            col.spans.push_back(oasisSpan);
         }
 
         for (int i = 0; i < mergedCount; ++i)
@@ -1030,8 +1074,22 @@ void LODMesher::buildVoxelLOD(const LODMeshRequest &req, std::vector<float> &out
         col.pDepth = s.pDepth;
         col.hasPillar = s.hasPillar;
 
-        // Tier 1 Hell Floor span: 0..floorH (pillars are part of floorH)
-        col.spans.push_back({s.floorH, 0, s.hellSurface, false, true});
+        // Tier 1 Hell Floor span: 0..floorH (pillars are part of floorH).
+        // When the hell floor top is a lava fissure, the top layer is a
+        // liquid (separate storage) and the solid span stops below it.
+        if (s.hellLiquid != LiquidType::None) {
+            col.spans.push_back({s.floorH - 1, 0, s.hellSurface, false, true});
+            LODSpan lavaSpan;
+            lavaSpan.topY = s.floorH;
+            lavaSpan.bottomY = s.floorH;
+            lavaSpan.surfaceType = BlockType::Air;
+            lavaSpan.needsBottomCap = false;
+            lavaSpan.needsSkirt = true;
+            lavaSpan.liquid = s.hellLiquid;
+            col.spans.push_back(lavaSpan);
+        } else {
+            col.spans.push_back({s.floorH, 0, s.hellSurface, false, true});
+        }
 
         // Tier 2 Continent + Hourglass stem (+ volcanic spikes)
         appendContinentSpans(s, wx, wz, stride, false, col);
@@ -1196,8 +1254,22 @@ void LODMesher::buildAnalyticalLOD(const LODMeshRequest &req, std::vector<float>
         col.pDepth = s.pDepth;
         col.hasPillar = s.hasPillar;
 
-        // 1. Tier 1: Hell Floor (pillars are part of floorH)
-        col.spans.push_back({s.floorH, 0, s.hellSurface, false, true});
+        // 1. Tier 1: Hell Floor (pillars are part of floorH).
+        // When the hell floor top is a lava fissure, the top layer is a
+        // liquid (separate storage) and the solid span stops below it.
+        if (s.hellLiquid != LiquidType::None) {
+            col.spans.push_back({s.floorH - 1, 0, s.hellSurface, false, true});
+            LODSpan lavaSpan;
+            lavaSpan.topY = s.floorH;
+            lavaSpan.bottomY = s.floorH;
+            lavaSpan.surfaceType = BlockType::Air;
+            lavaSpan.needsBottomCap = false;
+            lavaSpan.needsSkirt = true;
+            lavaSpan.liquid = s.hellLiquid;
+            col.spans.push_back(lavaSpan);
+        } else {
+            col.spans.push_back({s.floorH, 0, s.hellSurface, false, true});
+        }
 
         // 2. Tier 2: Continent (Plateau Body Slab) + Hourglass stem pillars
         //    (+ Volcanic Mountain inward spikes)

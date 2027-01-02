@@ -75,6 +75,7 @@ add_executable(doofus
     src/world/Chunk.cpp
     src/world/liquid/LiquidStorage.cpp
     src/world/liquid/LiquidDynamics.cpp
+    src/world/liquid/WaterGameplay.cpp
     src/world/noise/Noise.cpp
     src/world/noise/PerlinNoise.cpp
     src/world/noise/CellularNoise.cpp
